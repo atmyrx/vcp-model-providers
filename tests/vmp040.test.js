@@ -890,3 +890,248 @@ test('11. One-time HTTP 400 fallback when upstream rejects prompt_cache_key', as
         resetPromptCacheKeySupport();
     }
 });
+
+test('12. Model default reasoning_effort, suffix variant expansion, hidden propagation & state persistence', async () => {
+    const dir = makeTempDir('vmp-reasoning-');
+    const stateFile = path.join(dir, 'state.json');
+    const calls = [];
+
+    function makeMockPluginManager() {
+        const pm = new EventEmitter();
+        pm.serviceModules = new Map();
+        const modelDetails = [
+            {
+                id: 'gpt-6.3-astra',
+                displayName: 'GPT-6.3 Astra',
+                contextWindow: 400000,
+                inputModalities: ['text'],
+                supportedInput: ['text'],
+                reasoningLevels: ['low', 'medium', 'high', 'xhigh']
+            },
+            {
+                id: 'gpt-5-mini',
+                displayName: 'GPT-5 Mini',
+                contextWindow: 128000,
+                inputModalities: ['text'],
+                supportedInput: ['text'],
+                reasoningLevels: null
+            }
+        ];
+
+        const innerAdapter = Object.freeze({
+            version: 1,
+            isReady: async () => true,
+            listModels: async () => modelDetails.map(m => ({ id: m.id, displayName: m.displayName })),
+            async generate(request) {
+                calls.push({
+                    model: request.model,
+                    reasoning_effort: request.reasoning_effort
+                });
+                return new Response(JSON.stringify({
+                    id: 'resp_test',
+                    object: 'chat.completion',
+                    model: request.model,
+                    choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }]
+                }), { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+        });
+
+        const fakeInstance = Object.freeze({
+            descriptor: Object.freeze({
+                version: 1,
+                providerId: 'chatgpt-plan',
+                serviceName: 'VMPChatGPT',
+                displayName: 'VMP ChatGPT 订阅',
+                toolMode: 'text-only'
+            }),
+            modelProvider: innerAdapter,
+            management: Object.freeze({
+                status: () => ({
+                    phase: 'connected',
+                    ready: true,
+                    signedIn: true,
+                    planEnabled: true,
+                    accounts: [],
+                    omitSampling: true,
+                    omittedParameters: [],
+                    lastError: null
+                }),
+                models: () => ({ available: true, updatedAt: Date.now(), models: modelDetails }),
+                async testInference({ model, reasoningEffort }) {
+                    calls.push({ test: true, model, reasoningEffort });
+                    return { model, reasoningEffort: reasoningEffort ?? null, latencyMs: 1, usage: null, preview: 'OK' };
+                }
+            }),
+            detach: async () => true
+        });
+
+        const fakeService = Object.freeze({
+            descriptor: fakeInstance.descriptor,
+            attachVmp: async () => fakeInstance
+        });
+
+        pm.serviceModules.set('VMPChatGPT', {
+            manifest: {
+                name: 'VMPChatGPT',
+                version: '0.5.0',
+                pluginType: 'service',
+                communication: { protocol: 'direct' },
+                vmpProvider: { version: 1, providerId: 'chatgpt-plan' }
+            },
+            module: fakeService
+        });
+        pm.getServiceModule = name => pm.serviceModules.get(name)?.module ?? null;
+        return pm;
+    }
+
+    async function waitJob(admin, serial) {
+        for (let i = 0; i < 40; i++) {
+            const snap = admin.list();
+            const op = snap.providers.find(p => p.providerId === 'chatgpt-plan')?.operation;
+            if (op && op.serial === serial && !op.pending) {
+                assert.equal(op.ok, true, `admin op failed: ${op.error}`);
+                return op;
+            }
+            await new Promise(r => setTimeout(r, 10));
+        }
+        throw new Error('Admin job timed out');
+    }
+
+    async function invoke(runtime, publicModel) {
+        const sig = new AbortController().signal;
+        const binding = await runtime.host.bindExtension({
+            req: {},
+            model: publicModel,
+            signal: sig
+        });
+        try {
+            const res = await binding.transport(null, {
+                body: JSON.stringify({
+                    model: publicModel,
+                    stream: false,
+                    messages: [{ role: 'user', content: 'hi' }]
+                }),
+                signal: sig
+            });
+            assert.equal(res.status, 200);
+        } finally {
+            binding.release();
+        }
+    }
+
+    try {
+        const pm1 = makeMockPluginManager();
+        const rt1 = createVmpRuntime({ pluginManager: pm1, stateFile });
+        const admin1 = createAdminService(rt1.management);
+        await rt1.management.enable('chatgpt-plan');
+
+        const baseCatalog = { object: 'list', data: [{ id: 'gpt-4o-ordinary', object: 'model' }] };
+        const sig = new AbortController().signal;
+
+        // 1. Initial catalog has only the 2 base extension models and sends no reasoning_effort.
+        const cat1 = await rt1.host.extendCatalog(baseCatalog, {}, sig);
+        assert.deepEqual(cat1.data.map(x => x.id), [
+            'gpt-4o-ordinary',
+            'vmp/chatgpt-plan/gpt-6.3-astra',
+            'vmp/chatgpt-plan/gpt-5-mini'
+        ]);
+        await invoke(rt1, 'vmp/chatgpt-plan/gpt-6.3-astra');
+        assert.deepEqual(calls.at(-1), { model: 'gpt-6.3-astra', reasoning_effort: undefined });
+
+        // 2. Setting default reasoningEffort applies to base model calls and testInference.
+        const jobEffort = admin1.start('chatgpt-plan', {
+            action: 'setModelReasoning',
+            modelId: 'gpt-6.3-astra',
+            reasoningEffort: 'medium'
+        });
+        await waitJob(admin1, jobEffort.serial);
+        const snap1 = admin1.list();
+        const astraMeta1 = snap1.providers[0].models.items.find(m => m.id === 'gpt-6.3-astra');
+        assert.equal(astraMeta1.reasoningEffort, 'medium');
+        assert.equal(astraMeta1.expandReasoningVariants, false);
+
+        await invoke(rt1, 'vmp/chatgpt-plan/gpt-6.3-astra');
+        assert.deepEqual(calls.at(-1), { model: 'gpt-6.3-astra', reasoning_effort: 'medium' });
+
+        const jobTest = admin1.start('chatgpt-plan', {
+            action: 'testInference',
+            model: 'gpt-6.3-astra'
+        });
+        const opTest = await waitJob(admin1, jobTest.serial);
+        assert.equal(opTest.testResult.reasoningEffort, 'medium');
+        assert.deepEqual(calls.at(-1), { test: true, model: 'gpt-6.3-astra', reasoningEffort: 'medium' });
+
+        // 3. Expanding suffix variants exposes -low/-medium/-high/-xhigh only for models with reasoningLevels.
+        const jobExpand = admin1.start('chatgpt-plan', {
+            action: 'setModelReasoning',
+            modelId: 'gpt-6.3-astra',
+            expandVariants: true
+        });
+        await waitJob(admin1, jobExpand.serial);
+        const cat2 = await rt1.host.extendCatalog(baseCatalog, {}, sig);
+        assert.deepEqual(cat2.data.map(x => x.id), [
+            'gpt-4o-ordinary',
+            'vmp/chatgpt-plan/gpt-6.3-astra',
+            'vmp/chatgpt-plan/gpt-6.3-astra-low',
+            'vmp/chatgpt-plan/gpt-6.3-astra-medium',
+            'vmp/chatgpt-plan/gpt-6.3-astra-high',
+            'vmp/chatgpt-plan/gpt-6.3-astra-xhigh',
+            'vmp/chatgpt-plan/gpt-5-mini'
+        ]);
+
+        // Different agents selecting -low and -xhigh resolve independently; base still uses default 'medium'.
+        await invoke(rt1, 'vmp/chatgpt-plan/gpt-6.3-astra-low');
+        assert.deepEqual(calls.at(-1), { model: 'gpt-6.3-astra', reasoning_effort: 'low' });
+        await invoke(rt1, 'vmp/chatgpt-plan/gpt-6.3-astra-xhigh');
+        assert.deepEqual(calls.at(-1), { model: 'gpt-6.3-astra', reasoning_effort: 'xhigh' });
+        await invoke(rt1, 'vmp/chatgpt-plan/gpt-6.3-astra');
+        assert.deepEqual(calls.at(-1), { model: 'gpt-6.3-astra', reasoning_effort: 'medium' });
+
+        // 4. Hiding base model hides and rejects all expanded variants; restoring brings them back.
+        const jobHide = admin1.start('chatgpt-plan', {
+            action: 'toggleModel',
+            modelId: 'gpt-6.3-astra',
+            visible: false
+        });
+        await waitJob(admin1, jobHide.serial);
+        const catHidden = await rt1.host.extendCatalog(baseCatalog, {}, sig);
+        assert.deepEqual(catHidden.data.map(x => x.id), [
+            'gpt-4o-ordinary',
+            'vmp/chatgpt-plan/gpt-5-mini'
+        ]);
+        await assert.rejects(
+            () => rt1.host.bindExtension({ req: {}, model: 'vmp/chatgpt-plan/gpt-6.3-astra-high', signal: sig }),
+            err => err?.code === 'PROVIDER_MODEL_UNAVAILABLE'
+        );
+
+        const jobShow = admin1.start('chatgpt-plan', {
+            action: 'toggleModel',
+            modelId: 'gpt-6.3-astra',
+            visible: true
+        });
+        await waitJob(admin1, jobShow.serial);
+        const catRestored = await rt1.host.extendCatalog(baseCatalog, {}, sig);
+        assert.ok(catRestored.data.some(x => x.id === 'vmp/chatgpt-plan/gpt-6.3-astra-high'));
+
+        admin1.close();
+        await rt1.close();
+
+        // 5. Cold restart loads persisted reasoningDefaults and expandedReasoningModels.
+        const pm2 = makeMockPluginManager();
+        const rt2 = createVmpRuntime({ pluginManager: pm2, stateFile });
+        const admin2 = createAdminService(rt2.management);
+        await rt2.management.restore();
+        const snap2 = admin2.list();
+        const astraMeta2 = snap2.providers[0].models.items.find(m => m.id === 'gpt-6.3-astra');
+        assert.equal(astraMeta2.reasoningEffort, 'medium');
+        assert.equal(astraMeta2.expandReasoningVariants, true);
+        const catPersist = await rt2.host.extendCatalog(baseCatalog, {}, sig);
+        assert.ok(catPersist.data.some(x => x.id === 'vmp/chatgpt-plan/gpt-6.3-astra-low'));
+        assert.ok(catPersist.data.some(x => x.id === 'vmp/chatgpt-plan/gpt-6.3-astra-xhigh'));
+
+        admin2.close();
+        await rt2.close();
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

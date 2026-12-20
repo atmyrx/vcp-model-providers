@@ -33,6 +33,10 @@
   - 请求同步携带话题级稳定 `session_id` 请求头与 `prompt_cache_key`（若上游以 HTTP 400 拒绝 `prompt_cache_key`，自动安全回退为仅发送 `session_id` 请求头）。
   - 支持 `<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分，把静态人格/工具规范与动态上下文拆成独立 `developer` 消息。
   - 内置只记录哈希、不打印正文/凭据的 `[VMPChatGPT][cache]` 诊断日志，透传 `cached_tokens` / `cache_write_tokens` / `reasoning_tokens`。
+- **推理档位选择（默认档位 + 按模型展开后缀变体）**：
+  - 在 VMP 管理页「模型目录」中，每个支持多档位推理的模型可直接下拉选择默认 `reasoning_effort`（如 `默认（不传）` / `low` / `medium` / `high` / `xhigh`），持久化至 `state.json`。
+  - 勾选 **「展开后缀」** 后，`/v1/models` 会额外暴露 `vmp/<providerId>/<modelId>-low` / `-medium` / `-high` / `-xhigh` 变体；不同 Agent 可直接在 VCPChat 原生模型下拉列表中各自选档，请求发往上游时自动还原为真实模型名 + `reasoning_effort`。
+  - 隐藏基础模型时，其展开的全部后缀变体一并隐藏并拒绝绑定。
 - **可逆最小宿主接线**：附带一键安装与卸载脚本，安装前自动逐字节备份宿主原件，支持 `--dry-run` 预检和 `--uninstall` 完整回滚。
 
 ---
@@ -97,8 +101,8 @@ node scripts/install.mjs --target /path/to/VCPToolBox --uninstall
 1. 打开 VCPToolBox Web 管理面板，在左侧 **「工具 & 插件」** 下进入 **「VMP 模型供应商管理」**。
 2. 在 **VMP ChatGPT 订阅** 卡片中启用供应商，点击 **Continue with ChatGPT**。
 3. 在弹出的 OpenAI 官方授权页确认允许本地 VCP 使用你的 ChatGPT 套餐额度。
-4. 授权完成后，管理页会拉取可用模型目录（支持搜索、勾选是否对外展示、手动“测试推理”以及刷新目录）。
-5. 切回 VCPChat，在任意 Agent 的原生模型下拉列表中选择 `vmp/chatgpt-plan/...` 即可开始对话（原有的人格、日记、OneRing 与 VCP 文本工具调用全部照常运行）。
+4. 授权完成后，管理页会拉取可用模型目录（支持搜索、勾选是否对外展示、按模型设置默认推理档位或勾选「展开后缀」暴露 `-low / -medium / -high / -xhigh` 变体、手动“测试推理”以及刷新目录）。
+5. 切回 VCPChat，在任意 Agent 的原生模型下拉列表中选择 `vmp/chatgpt-plan/...`（或勾选展开后的 `...-high` 等档位变体）即可开始对话（原有的人格、日记、OneRing 与 VCP 文本工具调用全部照常运行）。
 
 ---
 
@@ -141,7 +145,7 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Ag
 npm test
 ```
 
-包含 11 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退）以及安装/幂等重跑/逐字节卸载测试。
+包含 12 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化）以及安装/幂等重跑/逐字节卸载测试。
 
 ---
 
@@ -157,7 +161,7 @@ vcp-model-providers/
 ├── scripts/
 │   └── install.mjs           # 一键安装 / 预检 / 卸载回滚脚本
 ├── tests/
-│   ├── vmp040.test.js        # 11 项核心离线测试
+│   ├── vmp040.test.js        # 12 项核心离线测试
 │   └── installer.test.mjs    # 安装与逐字节回滚测试
 ├── LICENSE
 ├── README.md

@@ -3,10 +3,11 @@ import { computed, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 type Action = 'enable' | 'disable' | 'connect' | 'cancelSignIn' |
   'disconnect' | 'refreshModels' | 'resumeAfterUsageReview' | 'acknowledgePlanUse' |
-  'toggleModel' | 'testInference'
+  'toggleModel' | 'setModelReasoning' | 'testInference'
 
 interface TestResult {
   model: string
+  reasoningEffort?: string | null
   latencyMs: number
   preview: string
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null
@@ -48,6 +49,8 @@ interface Model {
   inputModalities: string[] | null
   supportedInput: string[] | null
   reasoningLevels: string[] | null
+  reasoningEffort?: string | null
+  expandReasoningVariants?: boolean
 }
 
 interface Connection {
@@ -272,7 +275,13 @@ async function refresh() {
 async function perform(
   row: Provider,
   action: Action,
-  extra?: boolean | { modelId?: string; visible?: boolean; model?: string }
+  extra?: boolean | {
+    modelId?: string
+    visible?: boolean
+    model?: string
+    reasoningEffort?: string | null
+    expandVariants?: boolean
+  }
 ) {
   const id = row.providerId
   if (disposed || offline.value || !available(row, action) || submitting[id]) return
@@ -298,6 +307,15 @@ async function perform(
   if (action === 'toggleModel' && typeof extra === 'object' && extra) {
     body.modelId = extra.modelId
     body.visible = extra.visible
+  }
+  if (action === 'setModelReasoning' && typeof extra === 'object' && extra) {
+    body.modelId = extra.modelId
+    if (Object.prototype.hasOwnProperty.call(extra, 'reasoningEffort')) {
+      body.reasoningEffort = extra.reasoningEffort
+    }
+    if (Object.prototype.hasOwnProperty.call(extra, 'expandVariants')) {
+      body.expandVariants = extra.expandVariants
+    }
   }
   if (action === 'testInference' && typeof extra === 'object' && extra?.model) {
     body.model = extra.model
@@ -403,7 +421,7 @@ onBeforeUnmount(() => {
           已退出本地账号，但远端撤销尚未确认。请在供应商官方设置中检查连接。
         </p>
         <p v-else-if="row.operation?.ok === true && row.operation.testResult" class="vmp-status ready">
-          测试推理通过 · {{ row.operation.testResult.model }} · {{ row.operation.testResult.latencyMs }}ms · 回复：{{ row.operation.testResult.preview }}
+          测试推理通过 · {{ row.operation.testResult.model }}<template v-if="row.operation.testResult.reasoningEffort"> · 档位：{{ row.operation.testResult.reasoningEffort }}</template> · {{ row.operation.testResult.latencyMs }}ms · 回复：{{ row.operation.testResult.preview }}
         </p>
 
         <fieldset :disabled="offline">
@@ -513,11 +531,35 @@ onBeforeUnmount(() => {
                       <td>
                         <strong>{{ item.displayName }}</strong>
                         <code>vmp/{{ row.providerId }}/{{ item.id }}</code>
+                        <small v-if="item.expandReasoningVariants && item.reasoningLevels?.length" class="vmp-variant-hint">
+                          已展开：{{ item.reasoningLevels.map(l => '-' + l).join(' / ') }}
+                        </small>
                       </td>
                       <td>{{ item.contextWindow?.toLocaleString() ?? '未知' }}</td>
                       <td>{{ displayList(item.inputModalities) }}</td>
                       <td>{{ displayList(item.supportedInput) }}</td>
-                      <td>{{ displayList(item.reasoningLevels) }}</td>
+                      <td>
+                        <div v-if="item.reasoningLevels?.length" class="vmp-reasoning-cell">
+                          <select :value="item.reasoningEffort || ''"
+                                  :disabled="busy(row) || !available(row, 'setModelReasoning')"
+                                  aria-label="默认推理档位"
+                                  @change="perform(row, 'setModelReasoning', { modelId: item.id, reasoningEffort: ($event.target as HTMLSelectElement).value || null })">
+                            <option value="">默认（不传）</option>
+                            <option v-for="level in item.reasoningLevels" :key="level" :value="level">
+                              {{ level }}
+                            </option>
+                          </select>
+                          <label class="vmp-expand-toggle"
+                                 title="勾上后在 VCPChat 模型列表中额外展开 -low / -medium / -high / -xhigh 等变体，便于不同 Agent 各自选档">
+                            <input type="checkbox"
+                                   :checked="item.expandReasoningVariants === true"
+                                   :disabled="busy(row) || !available(row, 'setModelReasoning')"
+                                   @change="perform(row, 'setModelReasoning', { modelId: item.id, expandVariants: ($event.target as HTMLInputElement).checked })" />
+                            展开后缀
+                          </label>
+                        </div>
+                        <span v-else>{{ displayList(item.reasoningLevels) }}</span>
+                      </td>
                     </tr>
                   </tbody>
                 </table>
@@ -575,4 +617,8 @@ onBeforeUnmount(() => {
 .vmp-welcome h3{font-size:20px}
 .vmp-welcome p{margin:14px 0}
 .vmp-page button:focus-visible,.vmp-page a:focus-visible{outline:2px solid #37af9e;outline-offset:3px}
+.vmp-reasoning-cell{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.vmp-reasoning-cell select{font-size:12px;padding:4px 8px;border-radius:6px}
+.vmp-expand-toggle{display:inline-flex;align-items:center;gap:4px;font-size:12px;white-space:nowrap;cursor:pointer;opacity:.9}
+.vmp-variant-hint{display:block;opacity:.72;margin-top:2px}
 </style>

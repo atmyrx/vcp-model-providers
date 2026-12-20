@@ -1,6 +1,6 @@
 {
   "name": "vcp-model-providers",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Vendor-neutral model provider extension for VCPToolBox with an official OpenAI Sign in with ChatGPT (SIWC) provider plugin — zero VCPChat frontend changes and zero external npm dependencies.",
   "author": "瑶序@冬竹子（翔）",
   "repository": {

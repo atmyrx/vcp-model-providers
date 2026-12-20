@@ -120,7 +120,7 @@ async function attachVmp({ version, ProviderError, onChange, omitSampling = true
                     if (!view.available) throw failure('PROVIDER_CATALOG_UNAVAILABLE');
                     return view;
                 },
-                async testInference({ model } = {}) {
+                async testInference({ model, reasoningEffort } = {}) {
                     accounts();
                     const provider = record.provider;
                     if (!provider) throw failure('PROVIDER_NOT_READY');
@@ -129,22 +129,30 @@ async function attachVmp({ version, ProviderError, onChange, omitSampling = true
                         ? model.trim()
                         : view.models[0]?.id;
                     if (!targetModel) throw failure('PROVIDER_CATALOG_UNAVAILABLE');
+                    const targetMeta = view.models.find(item => item.id === targetModel);
+                    const effectiveEffort = typeof reasoningEffort === 'string' &&
+                        Array.isArray(targetMeta?.reasoningLevels) &&
+                        targetMeta.reasoningLevels.includes(reasoningEffort)
+                        ? reasoningEffort : null;
                     const startedAt = Date.now();
                     const controller = new AbortController();
                     const signal = AbortSignal.any([
                         controller.signal,
                         AbortSignal.timeout(45000)
                     ]);
-                    const response = await provider.adapter.generate({
+                    const genRequest = {
                         model: targetModel,
                         stream: false,
                         messages: [{ role: 'user', content: 'Reply with OK only.' }],
                         signal
-                    }, { signal });
+                    };
+                    if (effectiveEffort) genRequest.reasoning_effort = effectiveEffort;
+                    const response = await provider.adapter.generate(genRequest, { signal });
                     const data = await response.json();
                     const reply = data?.choices?.[0]?.message?.content ?? '';
                     return Object.freeze({
                         model: targetModel,
+                        reasoningEffort: effectiveEffort,
                         latencyMs: Date.now() - startedAt,
                         usage: data?.usage ?? null,
                         preview: String(reply).slice(0, 80)

@@ -3,10 +3,11 @@
 const ID = /^[a-z][a-z0-9-]{0,39}$/;
 const PROFILE = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const MODEL = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const REASONING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const operations = new Set([
     'enable', 'disable', 'connect', 'cancelSignIn', 'disconnect',
     'refreshModels', 'resumeAfterUsageReview', 'acknowledgePlanUse',
-    'toggleModel', 'testInference'
+    'toggleModel', 'setModelReasoning', 'testInference'
 ]);
 const phases = new Set([
     'initializing', 'disconnected', 'signing-in', 'connected',
@@ -68,8 +69,15 @@ function choices(values, allowed) {
     return [...new Set(values.filter(value => allowed.includes(value)))];
 }
 
-function publicModel(row, hiddenSet) {
+function publicModel(row, hiddenSet, reasoningDefaults, expandedSet) {
     if (typeof row?.id !== 'string' || !MODEL.test(row.id)) return null;
+    const levels = choices(row.reasoningLevels, REASONING_LEVELS);
+    const savedEffort = reasoningDefaults && Object.hasOwn(reasoningDefaults, row.id)
+        ? reasoningDefaults[row.id] : null;
+    const reasoningEffort = typeof savedEffort === 'string' &&
+        REASONING_LEVELS.includes(savedEffort) &&
+        (!Array.isArray(levels) || levels.includes(savedEffort))
+        ? savedEffort : null;
     return {
         id: row.id,
         displayName: label(row.displayName, row.id),
@@ -77,8 +85,9 @@ function publicModel(row, hiddenSet) {
         contextWindow: positive(row.contextWindow),
         inputModalities: choices(row.inputModalities, ['text', 'image', 'file', 'audio', 'video']),
         supportedInput: choices(row.supportedInput, ['text', 'image', 'file', 'audio', 'video']),
-        reasoningLevels: choices(row.reasoningLevels,
-            ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'])
+        reasoningLevels: levels,
+        reasoningEffort,
+        expandReasoningVariants: Boolean(expandedSet && expandedSet.has(row.id))
     };
 }
 
@@ -95,6 +104,9 @@ function publicAccount(row) {
 
 function providerView(management, entry, operation) {
     const hiddenSet = new Set(Array.isArray(entry.hiddenModels) ? entry.hiddenModels : []);
+    const expandedSet = new Set(Array.isArray(entry.expandedReasoningModels) ? entry.expandedReasoningModels : []);
+    const reasoningDefaults = entry.reasoningDefaults && typeof entry.reasoningDefaults === 'object'
+        ? entry.reasoningDefaults : {};
     const row = {
         providerId: entry.providerId,
         displayName: label(entry.displayName, entry.providerId, 120),
@@ -144,14 +156,15 @@ function providerView(management, entry, operation) {
             'refreshModels', 'resumeAfterUsageReview', 'acknowledgePlanUse', 'testInference']) {
             if (typeof api[action] === 'function') row.actions.push(action);
         }
-        row.actions.push('toggleModel');
+        row.actions.push('toggleModel', 'setModelReasoning');
         if (typeof api.models === 'function') {
             const catalog = api.models();
             if (catalog?.available === true && Array.isArray(catalog.models) &&
                 catalog.models.length <= 1000) {
                 row.models = {
                     updatedAt: positive(catalog.updatedAt),
-                    items: catalog.models.map(item => publicModel(item, hiddenSet)).filter(Boolean)
+                    items: catalog.models.map(item =>
+                        publicModel(item, hiddenSet, reasoningDefaults, expandedSet)).filter(Boolean)
                 };
             }
         }
@@ -171,6 +184,7 @@ function parseCommand(body) {
         action === 'acknowledgePlanUse' ? ['action', 'profileId'] :
         action === 'enable' ? ['action', 'omitSampling'] :
         action === 'toggleModel' ? ['action', 'modelId', 'visible'] :
+        action === 'setModelReasoning' ? ['action', 'modelId', 'reasoningEffort', 'expandVariants'] :
         action === 'testInference' ? ['action', 'model'] : ['action'];
     if (Object.keys(body).some(key => !allowed.includes(key))) fail('VMP_INVALID_REQUEST');
     const options = {};
@@ -179,6 +193,27 @@ function parseCommand(body) {
             typeof body.visible !== 'boolean') fail('VMP_INVALID_REQUEST');
         options.modelId = body.modelId;
         options.visible = body.visible;
+    }
+    if (action === 'setModelReasoning') {
+        if (typeof body.modelId !== 'string' || !MODEL.test(body.modelId)) {
+            fail('VMP_INVALID_REQUEST');
+        }
+        const hasEffort = Object.hasOwn(body, 'reasoningEffort');
+        const hasExpand = Object.hasOwn(body, 'expandVariants');
+        if (!hasEffort && !hasExpand) fail('VMP_INVALID_REQUEST');
+        options.modelId = body.modelId;
+        if (hasEffort) {
+            const effort = body.reasoningEffort;
+            if (effort !== null && effort !== '' &&
+                (typeof effort !== 'string' || !REASONING_LEVELS.includes(effort))) {
+                fail('VMP_INVALID_REQUEST');
+            }
+            options.reasoningEffort = effort === '' ? null : effort;
+        }
+        if (hasExpand) {
+            if (typeof body.expandVariants !== 'boolean') fail('VMP_INVALID_REQUEST');
+            options.expandVariants = body.expandVariants;
+        }
     }
     if (action === 'testInference' && Object.hasOwn(body, 'model')) {
         if (body.model !== null && body.model !== '' &&
@@ -243,7 +278,8 @@ function createAdminService(management) {
             return previous.view;
         }
         if (previous?.view.pending) fail('VMP_PROVIDER_BUSY');
-        const api = (action === 'enable' || action === 'disable' || action === 'toggleModel')
+        const api = (action === 'enable' || action === 'disable' ||
+            action === 'toggleModel' || action === 'setModelReasoning')
             ? null : management.provider(id);
         if (api && typeof api[action] !== 'function') fail('VMP_ACTION_UNAVAILABLE');
         if (action === 'enable' && entry.enabled) fail('VMP_PROVIDER_BUSY');
@@ -284,14 +320,28 @@ function createAdminService(management) {
             case 'toggleModel':
                 management.setModelVisibility(id, options.modelId, options.visible);
                 break;
-            case 'testInference':
-                result = await api.testInference(options);
+            case 'setModelReasoning':
+                if (Object.hasOwn(options, 'reasoningEffort')) {
+                    management.setModelReasoningEffort(id, options.modelId, options.reasoningEffort);
+                }
+                if (Object.hasOwn(options, 'expandVariants')) {
+                    management.setModelReasoningExpanded(id, options.modelId, options.expandVariants);
+                }
+                break;
+            case 'testInference': {
+                const targetModel = options.model ?? api.models?.()?.models?.[0]?.id;
+                const defaultEffort = targetModel
+                    ? management.getDefaultReasoningEffort?.(id, targetModel) : null;
+                const testOpts = { ...options };
+                if (defaultEffort) testOpts.reasoningEffort = defaultEffort;
+                result = await api.testInference(testOpts);
                 management.recordUsage?.(id, {
                     ok: true,
                     latencyMs: result?.latencyMs ?? null,
                     usage: result?.usage ?? null
                 });
                 break;
+            }
             default:
                 fail('VMP_INVALID_REQUEST');
             }

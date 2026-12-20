@@ -8,6 +8,8 @@ const crypto = require('node:crypto');
 const PROVIDER_ID = /^[a-z][a-z0-9-]{0,39}$/;
 const SERVICE_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,79}$/;
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const REASONING_LEVELS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+const REASONING_LEVEL_SET = new Set(REASONING_LEVELS);
 
 function fail(code) {
     throw Object.assign(new Error(code), { code });
@@ -97,6 +99,7 @@ function createProviderManager({
     const persisted = loadPersistedState(stateFile);
     const records = new Map();
     const attachedServices = new Map();
+    const wrappedAdapters = new WeakMap();
     const failures = new Map();
     const statsByProvider = new Map();
     let closed = false;
@@ -108,12 +111,28 @@ function createProviderManager({
             persisted.providers[id] = {
                 enabled: false,
                 omitSampling: true,
-                hiddenModels: []
+                hiddenModels: [],
+                reasoningDefaults: {},
+                expandedReasoningModels: []
             };
         }
         const entry = persisted.providers[id];
         if (!Array.isArray(entry.hiddenModels)) entry.hiddenModels = [];
         if (typeof entry.omitSampling !== 'boolean') entry.omitSampling = true;
+        if (!entry.reasoningDefaults || typeof entry.reasoningDefaults !== 'object' || Array.isArray(entry.reasoningDefaults)) {
+            entry.reasoningDefaults = {};
+        } else {
+            for (const [k, v] of Object.entries(entry.reasoningDefaults)) {
+                if (!MODEL_ID.test(k) || typeof v !== 'string' || !REASONING_LEVEL_SET.has(v)) {
+                    delete entry.reasoningDefaults[k];
+                }
+            }
+        }
+        if (!Array.isArray(entry.expandedReasoningModels)) {
+            entry.expandedReasoningModels = [];
+        } else {
+            entry.expandedReasoningModels = [...new Set(entry.expandedReasoningModels.filter(m => typeof m === 'string' && MODEL_ID.test(m)))];
+        }
         return entry;
     }
 
@@ -174,8 +193,172 @@ function createProviderManager({
         return new Set(Array.isArray(entry?.hiddenModels) ? entry.hiddenModels : []);
     }
 
+    function getReasoningDefaults(id) {
+        const entry = persisted.providers[id];
+        const raw = entry?.reasoningDefaults;
+        const clean = {};
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            for (const [k, v] of Object.entries(raw)) {
+                if (MODEL_ID.test(k) && typeof v === 'string' && REASONING_LEVEL_SET.has(v)) {
+                    clean[k] = v;
+                }
+            }
+        }
+        return Object.freeze(clean);
+    }
+
+    function getDefaultReasoningEffort(id, modelId) {
+        if (typeof modelId !== 'string' || !MODEL_ID.test(modelId)) return null;
+        const raw = persisted.providers[id]?.reasoningDefaults?.[modelId];
+        return typeof raw === 'string' && REASONING_LEVEL_SET.has(raw) ? raw : null;
+    }
+
+    function setModelReasoningEffort(id, modelId, effort) {
+        assertId(id);
+        if (typeof modelId !== 'string' || !MODEL_ID.test(modelId)) {
+            fail('VMP_INVALID_REQUEST');
+        }
+        const normalized = effort === null || effort === '' ? null : effort;
+        if (normalized !== null && (typeof normalized !== 'string' || !REASONING_LEVEL_SET.has(normalized))) {
+            fail('VMP_INVALID_REQUEST');
+        }
+        const cfg = providerConfig(id);
+        if (normalized === null) delete cfg.reasoningDefaults[modelId];
+        else cfg.reasoningDefaults[modelId] = normalized;
+        flushState();
+        invalidate(id);
+        return Object.freeze({ modelId, reasoningEffort: normalized });
+    }
+
+    function expandedReasoningModels(id) {
+        const entry = persisted.providers[id];
+        const raw = Array.isArray(entry?.expandedReasoningModels) ? entry.expandedReasoningModels : [];
+        return new Set(raw.filter(m => typeof m === 'string' && MODEL_ID.test(m)));
+    }
+
+    function isReasoningExpanded(id, modelId) {
+        return expandedReasoningModels(id).has(modelId);
+    }
+
+    function setModelReasoningExpanded(id, modelId, expanded) {
+        assertId(id);
+        if (typeof modelId !== 'string' || !MODEL_ID.test(modelId) ||
+            typeof expanded !== 'boolean') {
+            fail('VMP_INVALID_REQUEST');
+        }
+        const cfg = providerConfig(id);
+        const set = new Set(cfg.expandedReasoningModels);
+        if (expanded) set.add(modelId);
+        else set.delete(modelId);
+        cfg.expandedReasoningModels = [...set];
+        flushState();
+        invalidate(id);
+        return Object.freeze({ modelId, expanded });
+    }
+
     function isModelHidden(id, modelId) {
-        return hiddenModels(id).has(modelId);
+        const hidden = hiddenModels(id);
+        if (hidden.has(modelId)) return true;
+        if (typeof modelId === 'string') {
+            const expanded = expandedReasoningModels(id);
+            for (const level of REASONING_LEVELS) {
+                const suffix = `-${level}`;
+                if (modelId.endsWith(suffix)) {
+                    const base = modelId.slice(0, -suffix.length);
+                    if (expanded.has(base) && hidden.has(base)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function getModelReasoningLevels(record) {
+        const map = new Map();
+        try {
+            const view = record.instance?.management?.models?.();
+            const items = Array.isArray(view?.models) ? view.models : [];
+            for (const item of items) {
+                if (typeof item?.id !== 'string' || !Array.isArray(item.reasoningLevels)) continue;
+                const filtered = [...new Set(item.reasoningLevels.filter(v =>
+                    typeof v === 'string' && REASONING_LEVEL_SET.has(v)))];
+                if (filtered.length) map.set(item.id, filtered);
+            }
+        } catch {
+            // Best effort only; missing catalog details simply skip defaults/variants.
+        }
+        return map;
+    }
+
+    function wrapServiceForRegistry(record) {
+        const instance = record?.instance;
+        const inner = instance?.modelProvider;
+        if (!inner || typeof inner !== 'object') return instance;
+        if (wrappedAdapters.has(inner)) return wrappedAdapters.get(inner);
+
+        const providerId = record.descriptor.providerId;
+        const variantMap = new Map();
+
+        const wrappedAdapter = Object.freeze({
+            version: inner.version,
+            isReady: opts => inner.isReady(opts),
+            async listModels(opts) {
+                const baseModels = await inner.listModels(opts);
+                if (!Array.isArray(baseModels)) return baseModels;
+                const levelsByModel = getModelReasoningLevels(record);
+                const hidden = hiddenModels(providerId);
+                variantMap.clear();
+                const seen = new Set(baseModels.map(m => m?.id).filter(id => typeof id === 'string'));
+                const expanded = [];
+                for (const entry of baseModels) {
+                    expanded.push(entry);
+                    const id = entry?.id;
+                    if (typeof id !== 'string' || hidden.has(id) || !isReasoningExpanded(providerId, id)) {
+                        continue;
+                    }
+                    const levels = levelsByModel.get(id);
+                    if (!levels?.length) continue;
+                    for (const level of levels) {
+                        const variantId = `${id}-${level}`;
+                        if (!MODEL_ID.test(variantId) || seen.has(variantId) || expanded.length >= 1000) {
+                            continue;
+                        }
+                        seen.add(variantId);
+                        variantMap.set(variantId, Object.freeze({ baseId: id, effort: level }));
+                        expanded.push(Object.freeze({
+                            id: variantId,
+                            displayName: `${entry.displayName || id} (${level})`
+                        }));
+                    }
+                }
+                return Object.freeze(expanded);
+            },
+            generate(request, lifecycle) {
+                const reqModel = request?.model;
+                const variant = typeof reqModel === 'string' ? variantMap.get(reqModel) : null;
+                let baseModel = reqModel;
+                let effort = request?.reasoning_effort;
+                if (variant) {
+                    baseModel = variant.baseId;
+                    if (effort === undefined) effort = variant.effort;
+                } else if (effort === undefined && typeof reqModel === 'string') {
+                    const defaultEffort = getDefaultReasoningEffort(providerId, reqModel);
+                    if (defaultEffort) {
+                        const levels = getModelReasoningLevels(record).get(reqModel);
+                        if (levels?.includes(defaultEffort)) effort = defaultEffort;
+                    }
+                }
+                if (baseModel !== reqModel || effort !== request?.reasoning_effort) {
+                    const forwarded = { ...request, model: baseModel };
+                    if (effort !== undefined) forwarded.reasoning_effort = effort;
+                    return inner.generate(forwarded, lifecycle);
+                }
+                return inner.generate(request, lifecycle);
+            }
+        });
+
+        const wrappedService = Object.freeze({ modelProvider: wrappedAdapter });
+        wrappedAdapters.set(inner, wrappedService);
+        return wrappedService;
     }
 
     function setModelVisibility(id, modelId, visible) {
@@ -247,7 +430,7 @@ function createProviderManager({
         getServiceModule(name) {
             const record = attachedServices.get(name);
             return current(record) && record.phase === 'enabled'
-                ? record.instance : null;
+                ? wrapServiceForRegistry(record) : null;
         },
         async authorize(input) {
             const record = records.get(input.providerId);
@@ -449,6 +632,8 @@ function createProviderManager({
                     failures.has(id) ? 'failed' : 'disabled',
                 error: failures.get(id) ?? null,
                 hiddenModels: [...hiddenModels(id)],
+                reasoningDefaults: getReasoningDefaults(id),
+                expandedReasoningModels: [...expandedReasoningModels(id)],
                 stats: getStats(id)
             }));
         }
@@ -458,6 +643,8 @@ function createProviderManager({
                 enabled: false, phase: 'conflict',
                 error: 'VMP_PROVIDER_CONFLICT',
                 hiddenModels: [],
+                reasoningDefaults: Object.freeze({}),
+                expandedReasoningModels: [],
                 stats: getStats(id)
             }));
         }
@@ -496,6 +683,8 @@ function createProviderManager({
         registry,
         list, enable, disable, restore, reconcile, management, toolMode,
         hiddenModels, isModelHidden, setModelVisibility,
+        getReasoningDefaults, getDefaultReasoningEffort, setModelReasoningEffort,
+        expandedReasoningModels, isReasoningExpanded, setModelReasoningExpanded,
         recordUsage, getStats,
         close,
         generation: () => generation
