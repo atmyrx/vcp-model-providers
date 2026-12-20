@@ -1,0 +1,494 @@
+'use strict';
+
+const { createHash } = require('node:crypto');
+const { projectCatalog, PlanProtocolError } = require('./planProtocol');
+const { createVcpPlanResponse, publicFailure } = require('./planResponse');
+const { isPromptCacheKeySupported } = require('./planHttp');
+
+const SAMPLING = new Set([
+    'temperature', 'top_p', 'top_k', 'max_tokens', 'max_completion_tokens',
+    'stop', 'response_format', 'presence_penalty', 'frequency_penalty',
+    'n', 'user', 'seed', 'stream_options', 'logit_bias', 'logprobs',
+    'top_logprobs', 'metadata'
+]);
+
+const CONTROL = new Set([
+    'model', 'messages', 'stream', 'signal', 'reasoning_effort'
+]);
+
+const NATIVE_TOOL_KEYS = new Set([
+    'tools', 'tool_choice', 'parallel_tool_calls', 'functions', 'function_call'
+]);
+
+const SLUG = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const MAX_CHARS = 8 * 1024 * 1024;
+const CATALOG_TTL_MS = 5 * 60 * 1000;
+const CACHE_SPLIT_MARKER = '<!-- VMP_CACHE_SPLIT -->';
+const MAX_FINGERPRINTS = 16;
+const FINGERPRINT_CHUNK_CHARS = 1024;
+
+function reject(code) {
+    throw new PlanProtocolError(code);
+}
+
+function sha256Hex(value) {
+    return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function fingerprintInput(input) {
+    return input.map(item => {
+        const content = typeof item?.content === 'string' ? item.content : '';
+        const chunks = [];
+        for (let offset = 0; offset < content.length; offset += FINGERPRINT_CHUNK_CHARS) {
+            chunks.push(sha256Hex(content.slice(offset, offset + FINGERPRINT_CHUNK_CHARS)).slice(0, 12));
+        }
+        return {
+            role: typeof item?.role === 'string' && item.role ? item.role[0] : '?',
+            len: content.length,
+            hash: sha256Hex(content),
+            chunks
+        };
+    });
+}
+
+function compareFingerprints(prev, curr) {
+    if (!prev) {
+        return { matched: 0, total: curr.length, diff: 'cold' };
+    }
+    const limit = Math.min(prev.length, curr.length);
+    let matched = 0;
+    while (matched < limit &&
+        prev[matched].role === curr[matched].role &&
+        prev[matched].len === curr[matched].len &&
+        prev[matched].hash === curr[matched].hash) {
+        matched++;
+    }
+    if (matched === prev.length && matched === curr.length) {
+        return { matched, total: curr.length, diff: 'exact' };
+    }
+    if (matched === prev.length && curr.length > prev.length) {
+        return { matched, total: curr.length, diff: `append@${matched}` };
+    }
+    if (matched === curr.length && prev.length > curr.length) {
+        return { matched, total: curr.length, diff: `shrink@${matched}` };
+    }
+    const pItem = prev[matched];
+    const cItem = curr[matched];
+    if (pItem.role !== cItem.role) {
+        return { matched, total: curr.length, diff: `item[${matched}]role:${pItem.role}->${cItem.role}` };
+    }
+    const chunkLimit = Math.min(pItem.chunks.length, cItem.chunks.length);
+    let chunkIdx = 0;
+    while (chunkIdx < chunkLimit && pItem.chunks[chunkIdx] === cItem.chunks[chunkIdx]) {
+        chunkIdx++;
+    }
+    if (chunkIdx < chunkLimit) {
+        return { matched, total: curr.length, diff: `item[${matched}]~char${chunkIdx * FINGERPRINT_CHUNK_CHARS}` };
+    }
+    return { matched, total: curr.length, diff: `item[${matched}]len:${pItem.len}->${cItem.len}` };
+}
+
+function deriveSessionId(projectedRequest) {
+    const model = typeof projectedRequest?.model === 'string' ? projectedRequest.model : '';
+    const input = Array.isArray(projectedRequest?.input) ? projectedRequest.input : [];
+    const firstDev = input.find(item => item?.role === 'developer')?.content ?? '';
+    const devHead = typeof firstDev === 'string' ? firstDev.slice(0, 1024) : '';
+    const topicMatch = devHead.match(/当前聊天记录文件路径:\s*([^\r\n]+)/);
+    let seedParts;
+    if (topicMatch && topicMatch[1].trim()) {
+        seedParts = [model, 'topic', topicMatch[1].trim().toLowerCase()];
+    } else {
+        const firstUser = input.find(item => item?.role === 'user')?.content ?? '';
+        const cleanedUser = typeof firstUser === 'string'
+            ? firstUser.replace(/^\s*\[OneRing通知:[^\]]*\]\s*/, '').slice(0, 512)
+            : '';
+        seedParts = [model, devHead, cleanedUser];
+    }
+    const hash = sha256Hex(seedParts.join('\0')).slice(0, 32);
+    return `vmp-s-${hash}`;
+}
+
+function textContent(content) {
+    if (content === null || content === undefined) return '';
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) {
+        reject('PLAN_UNSUPPORTED_CAPABILITY');
+    }
+    const parts = [];
+    for (const part of content) {
+        if (typeof part === 'string') {
+            parts.push(part);
+            continue;
+        }
+        if (!part || typeof part !== 'object' || Array.isArray(part) ||
+            (part.type !== 'text' && part.type !== 'input_text') ||
+            typeof part.text !== 'string') {
+            reject('PLAN_UNSUPPORTED_CAPABILITY');
+        }
+        parts.push(part.text);
+    }
+    return parts.join('\n');
+}
+
+// The trusted host owns the final conversation and message roles.
+// This provider performs wire-format adaptation only. It never reads
+// agent files, executes tools or searches memory on its own.
+function projectTextRequest(request, { omitSampling = true, reasoningLevels = [] } = {}) {
+    if (!request || typeof request !== 'object' || Array.isArray(request) ||
+        typeof request.model !== 'string' || !SLUG.test(request.model) ||
+        typeof request.stream !== 'boolean' ||
+        !Array.isArray(request.messages) || !request.messages.length ||
+        request.messages.length > 10000) {
+        reject('PLAN_INVALID_REQUEST');
+    }
+
+    const omitted = [];
+    for (const key of Object.keys(request)) {
+        if (CONTROL.has(key)) continue;
+        if (NATIVE_TOOL_KEYS.has(key)) {
+            reject('PLAN_UNSUPPORTED_PARAMETER');
+        }
+        if (SAMPLING.has(key) && omitSampling === true) {
+            omitted.push(key);
+            continue;
+        }
+        reject('PLAN_UNSUPPORTED_PARAMETER');
+    }
+
+    const input = [];
+    let chars = 0;
+    let hasUser = false;
+
+    for (const row of request.messages) {
+        if (!row || typeof row !== 'object' || Array.isArray(row) ||
+            typeof row.role !== 'string') {
+            reject('PLAN_UNSUPPORTED_CAPABILITY');
+        }
+        if (Object.hasOwn(row, 'tool_calls') || Object.hasOwn(row, 'function_call')) {
+            reject('PLAN_UNSUPPORTED_CAPABILITY');
+        }
+
+        const text = textContent(row.content);
+        if (!text.length) continue;
+        if (!text.isWellFormed()) reject('PLAN_INVALID_REQUEST');
+        chars += text.length;
+        if (chars > MAX_CHARS) reject('PLAN_REQUEST_TOO_LARGE');
+
+        switch (row.role) {
+        case 'system':
+        case 'developer':
+            // GPT-6.2/6.3 treat top-level instructions as post-input and uncacheable.
+            // Place all system/developer text into input[] as developer items and
+            // honor explicit cache split markers as clean message boundaries.
+            if (text.includes(CACHE_SPLIT_MARKER)) {
+                for (const piece of text.split(CACHE_SPLIT_MARKER)) {
+                    const trimmed = piece.trim();
+                    if (trimmed.length) {
+                        input.push(Object.freeze({ role: 'developer', content: trimmed }));
+                    }
+                }
+            } else {
+                input.push(Object.freeze({ role: 'developer', content: text }));
+            }
+            break;
+        case 'assistant':
+        case 'user':
+            if (row.role === 'user' && text.trim()) hasUser = true;
+            input.push(Object.freeze({ role: row.role, content: text }));
+            break;
+        default:
+            reject('PLAN_UNSUPPORTED_CAPABILITY');
+        }
+    }
+
+    if (!hasUser) reject('PLAN_INVALID_REQUEST');
+
+    const projected = {
+        model: request.model,
+        input: Object.freeze(input),
+        store: false,
+        stream: true
+    };
+
+    if (request.reasoning_effort !== undefined) {
+        const effort = request.reasoning_effort;
+        if (typeof effort !== 'string' || !Array.isArray(reasoningLevels) ||
+            !reasoningLevels.includes(effort)) {
+            reject('PLAN_UNSUPPORTED_CAPABILITY');
+        }
+        projected.reasoning = Object.freeze({ effort });
+    }
+
+    return Object.freeze({
+        request: Object.freeze(projected),
+        omitted: Object.freeze(omitted)
+    });
+}
+
+// One adapter belongs to exactly one authorized account connection.
+// Replacing or closing that connection must invalidate this adapter.
+// ProviderError is supplied by VMP so the host can safely project failures
+// without this plugin importing implementation files from the host tree.
+function createPlanProvider({
+    connection, ProviderError, omitSampling = true, catalogTtlMs = CATALOG_TTL_MS
+} = {}) {
+    if (!connection || !(connection.signal instanceof AbortSignal) ||
+        typeof connection.isReady !== 'function' ||
+        typeof connection.getCatalog !== 'function' ||
+        typeof connection.openText !== 'function' ||
+        typeof ProviderError !== 'function' ||
+        typeof omitSampling !== 'boolean') {
+        throw new TypeError('Invalid VMPChatGPT provider dependencies.');
+    }
+
+    const controller = new AbortController();
+    const lifetime = AbortSignal.any([controller.signal, connection.signal]);
+    const scopeSessions = new WeakMap();
+    const lastFingerprints = new Map();
+    let catalog = null;
+    let cachedModels = null;
+    let catalogDetails = null;
+    let catalogUpdatedAt = null;
+    let catalogGeneration = 0;
+    let lastOmitted = Object.freeze([]);
+
+    function ready() {
+        if (lifetime.aborted) return false;
+        try {
+            return connection.isReady() === true && !lifetime.aborted;
+        } catch {
+            return false;
+        }
+    }
+
+    function failure(error) {
+        if (error instanceof ProviderError) return error;
+        const safe = publicFailure(error);
+        return new ProviderError(safe.code, safe.code);
+    }
+
+    function unavailable() {
+        return new ProviderError('PROVIDER_NOT_READY', 'PROVIDER_NOT_READY');
+    }
+
+    function signalFor(signal, requestLifetime) {
+        const signals = [lifetime];
+        for (const candidate of [signal, requestLifetime]) {
+            if (candidate === undefined) continue;
+            if (!(candidate instanceof AbortSignal)) {
+                throw new ProviderError('INVALID_PROVIDER_REQUEST', 'INVALID_PROVIDER_REQUEST');
+            }
+            signals.push(candidate);
+        }
+        return AbortSignal.any(signals);
+    }
+
+    async function listModels({ signal, force = false } = {}) {
+        if (!ready()) throw unavailable();
+        const active = signalFor(signal);
+        active.throwIfAborted();
+        if (!force && cachedModels && catalogUpdatedAt !== null &&
+            Date.now() - catalogUpdatedAt < catalogTtlMs) {
+            return cachedModels;
+        }
+        const generation = ++catalogGeneration;
+
+        try {
+            active.throwIfAborted();
+            const payload = await connection.getCatalog(active);
+            active.throwIfAborted();
+            if (!ready() || generation !== catalogGeneration) {
+                throw new ProviderError('PROVIDER_CHANGED', 'PROVIDER_CHANGED');
+            }
+            const models = projectCatalog(payload);
+            const labels = new Map(models.map(item => [item.id, item.displayName]));
+            const details = [];
+            const bySlug = new Map();
+            for (const row of payload.models) {
+                if (row?.visibility !== 'list') continue;
+                const values = Array.isArray(row.supported_reasoning_levels)
+                    ? row.supported_reasoning_levels : [];
+                const levels = [...new Set(values.map(value =>
+                    typeof value === 'string' ? value : value?.effort
+                ).filter(value => ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
+                    .includes(value)))];
+                const reasoningLevels = Object.freeze(levels);
+                const modalities = Array.isArray(row.input_modalities)
+                    ? Object.freeze([...new Set(row.input_modalities.filter(value =>
+                        ['text', 'image', 'file', 'audio', 'video'].includes(value)))])
+                    : null;
+                const contextWindow = Number.isSafeInteger(row.context_window) &&
+                    row.context_window > 0 ? row.context_window : null;
+                bySlug.set(row.slug, Object.freeze({ reasoningLevels }));
+                details.push(Object.freeze({
+                    id: row.slug,
+                    displayName: labels.get(row.slug) ?? row.slug,
+                    contextWindow,
+                    inputModalities: modalities,
+                    reasoningLevels: Array.isArray(row.supported_reasoning_levels)
+                        ? reasoningLevels : null,
+                    // The provider's implemented capability is narrower than
+                    // the account catalog. Never advertise them as identical.
+                    supportedInput: Object.freeze(['text'])
+                }));
+            }
+            catalog = bySlug;
+            cachedModels = models;
+            catalogDetails = Object.freeze(details);
+            catalogUpdatedAt = Date.now();
+            return models;
+        } catch (error) {
+            if (generation === catalogGeneration) {
+                catalog = null;
+                cachedModels = null;
+                catalogDetails = null;
+                catalogUpdatedAt = null;
+            }
+            if (active.aborted) active.throwIfAborted();
+            throw failure(error);
+        }
+    }
+
+    async function generate(request, requestLifetime) {
+        if (!ready()) throw unavailable();
+        if (!(request?.signal instanceof AbortSignal) ||
+            !(requestLifetime?.signal instanceof AbortSignal)) {
+            throw new ProviderError('INVALID_PROVIDER_REQUEST', 'INVALID_PROVIDER_REQUEST');
+        }
+        const active = signalFor(request.signal, requestLifetime.signal);
+        active.throwIfAborted();
+
+        const model = request.model;
+        const capability = catalog?.get(model);
+        if (!capability) {
+            throw new ProviderError('PROVIDER_MODEL_UNAVAILABLE', 'PROVIDER_MODEL_UNAVAILABLE');
+        }
+
+        try {
+            const projection = projectTextRequest(request, {
+                omitSampling,
+                reasoningLevels: capability.reasoningLevels
+            });
+            lastOmitted = projection.omitted;
+            active.throwIfAborted();
+
+            const scope = requestLifetime?.scope;
+            let sessionId;
+            if (scope && typeof scope === 'object') {
+                sessionId = scopeSessions.get(scope);
+                if (!sessionId) {
+                    sessionId = deriveSessionId(projection.request);
+                    scopeSessions.set(scope, sessionId);
+                }
+            } else {
+                sessionId = deriveSessionId(projection.request);
+            }
+
+            const fp = fingerprintInput(projection.request.input);
+            const prevFp = lastFingerprints.get(sessionId) ?? null;
+            const cmp = compareFingerprints(prevFp, fp);
+            if (lastFingerprints.has(sessionId)) {
+                lastFingerprints.delete(sessionId);
+            } else if (lastFingerprints.size >= MAX_FINGERPRINTS) {
+                const oldestKey = lastFingerprints.keys().next().value;
+                lastFingerprints.delete(oldestKey);
+            }
+            lastFingerprints.set(sessionId, fp);
+
+            return await createVcpPlanResponse({
+                model,
+                stream: request.stream,
+                signal: active,
+                openText(operationSignal) {
+                    if (!ready() || operationSignal.aborted ||
+                        catalog?.get(model) !== capability) {
+                        throw unavailable();
+                    }
+                    const upstream = connection.openText(projection.request, operationSignal, { sessionId });
+                    if (typeof upstream?.[Symbol.asyncIterator] !== 'function') {
+                        return upstream;
+                    }
+                    const rolesStr = fp.map(x => x.role).join(',');
+                    const lensStr = fp.map(x => x.len).join(',');
+                    return (async function* () {
+                        for await (const event of upstream) {
+                            if (event?.type === 'completed') {
+                                const u = event.usage;
+                                console.log(
+                                    `[VMPChatGPT][cache] model=${model} sid=${sessionId.slice(0, 14)} pck=${isPromptCacheKeySupported() ? 'on' : 'off'} items=${fp.length} roles=${rolesStr} lens=[${lensStr}] match=${cmp.matched}/${cmp.total} diff=${cmp.diff} usage=in:${u?.input_tokens ?? '?'}/cached:${u?.input_tokens_details?.cached_tokens ?? 0}/write:${u?.input_tokens_details?.cache_write_tokens ?? 0}/out:${u?.output_tokens ?? '?'}/reason:${u?.output_tokens_details?.reasoning_tokens ?? 0}`
+                                );
+                            }
+                            yield event;
+                        }
+                    })();
+                }
+            });
+        } catch (error) {
+            if (active.aborted) active.throwIfAborted();
+            // planResponse already projects transport failures to safe codes.
+            const safeCodes = new Set([
+                'PROVIDER_QUOTA_EXCEEDED', 'PROVIDER_USAGE_UNAVAILABLE',
+                'PROVIDER_RATE_LIMITED', 'PROVIDER_AUTH_REQUIRED',
+                'PROVIDER_ACCESS_DENIED', 'PROVIDER_NOT_READY',
+                'PROVIDER_UNSUPPORTED_CAPABILITY', 'PROVIDER_REQUEST_REJECTED',
+                'PROVIDER_RESPONSE_TIMEOUT', 'PROVIDER_UNAVAILABLE',
+                'PROVIDER_CONTEXT_BUDGET_EXCEEDED', 'INVALID_PROVIDER_REQUEST'
+            ]);
+            if (safeCodes.has(error?.code)) {
+                throw new ProviderError(error.code, error.code);
+            }
+            throw failure(error);
+        }
+    }
+
+    function catalogView() {
+        return Object.freeze({
+            available: ready() && catalogDetails !== null,
+            updatedAt: ready() ? catalogUpdatedAt : null,
+            models: ready() && catalogDetails ? catalogDetails : Object.freeze([])
+        });
+    }
+
+    function invalidateCatalog() {
+        catalogGeneration++;
+        catalog = null;
+        cachedModels = null;
+        catalogDetails = null;
+        catalogUpdatedAt = null;
+        lastOmitted = Object.freeze([]);
+    }
+
+    function close() {
+        if (controller.signal.aborted) return false;
+        invalidateCatalog();
+        controller.abort();
+        return true;
+    }
+
+    lifetime.addEventListener('abort', invalidateCatalog, { once: true });
+
+    return Object.freeze({
+        adapter: Object.freeze({
+            version: 1,
+            isReady: async ({ signal } = {}) => {
+                signal?.throwIfAborted();
+                return ready();
+            },
+            listModels,
+            generate
+        }),
+        owner: Object.freeze({
+            close,
+            invalidateCatalog,
+            catalogView,
+            inspect: () => Object.freeze({
+                ready: ready(),
+                modelCount: catalog?.size ?? null,
+                omittedParameters: lastOmitted,
+                closed: lifetime.aborted
+            })
+        })
+    });
+}
+
+module.exports = Object.freeze({ createPlanProvider, projectTextRequest, deriveSessionId });

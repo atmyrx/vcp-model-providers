@@ -1,0 +1,6 @@
+node_modules/
+.vmp-backup/
+*.vmp.enc
+state.json
+.DS_Store
+Thumbs.db

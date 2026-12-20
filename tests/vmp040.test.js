@@ -1,0 +1,892 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const EventEmitter = require('node:events');
+
+const vmpPlugin = require('../Plugin/VMP/index.js');
+const vmpChatGptPlugin = require('../Plugin/VMPChatGPT/index.js');
+const { createPlanStore } = require('../Plugin/VMPChatGPT/lib/planStore');
+const { signIn, verifyJwtWithJwks } = require('../Plugin/VMPChatGPT/lib/planOAuth');
+const { createPlanEventStream } = require('../Plugin/VMPChatGPT/lib/planEventStream');
+const { createPlanProvider, projectTextRequest, deriveSessionId } = require('../Plugin/VMPChatGPT/lib/planProvider');
+const { isPromptCacheKeySupported, resetPromptCacheKeySupport } = require('../Plugin/VMPChatGPT/lib/planHttp');
+const { createVcpPlanResponse } = require('../Plugin/VMPChatGPT/lib/planResponse');
+const { streamPlanText } = require('../Plugin/VMPChatGPT/lib/planInference');
+const { normalizeProxyUrl, resolveProxyUrl } = require('../Plugin/VMPChatGPT/lib/planProxy');
+const { createVmpRuntime } = require('../Plugin/VMP/lib/runtime');
+const { createAdminService } = require('../Plugin/VMP/lib/admin');
+const { ProviderError } = require('../modules/modelProvider/providerRegistry');
+
+function makeTempDir(prefix) {
+    return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function signRs256Jwt(header, payload, privateKey) {
+    const h = Buffer.from(JSON.stringify(header)).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    const input = Buffer.from(`${h}.${p}`, 'ascii');
+    const sig = crypto.sign('sha256', input, privateKey).toString('base64url');
+    return `${h}.${p}.${sig}`;
+}
+
+test('1. Zero-dependency plugin modules load cleanly', () => {
+    assert.equal(typeof vmpPlugin.initialize, 'function');
+    assert.equal(typeof vmpPlugin.getModelExtension, 'function');
+    assert.equal(typeof vmpChatGptPlugin.initialize, 'function');
+    assert.equal(typeof vmpChatGptPlugin.attachVmp, 'function');
+    assert.equal(vmpChatGptPlugin.descriptor.providerId, 'chatgpt-plan');
+});
+
+test('2. AES-256-GCM planStore round-trip and corruption protection', async () => {
+    const dir = makeTempDir('vmp-store-');
+    try {
+        const store = createPlanStore({ directory: dir });
+        const profileId = crypto.randomUUID();
+        const activationId = crypto.randomUUID();
+        const now = Date.now();
+
+        await store.transaction(state => {
+            state.profiles.push({
+                id: profileId,
+                clientId: 'client_test_1',
+                subject: 'user-sub-1',
+                email: 'user@example.com',
+                session: {
+                    clientId: 'client_test_1',
+                    subject: 'user-sub-1',
+                    activationId,
+                    accessToken: 'at-secret-123',
+                    refreshToken: 'rt-secret-456',
+                    idToken: 'id-token-789',
+                    scopes: ['openid', 'resource.invoke', 'chatgpt.tokens.use.direct'],
+                    savedAt: now,
+                    expiresAt: now + 3600_000
+                }
+            });
+            state.activeId = profileId;
+        });
+        await store.close();
+
+        // Raw file on disk must not contain plaintext token.
+        const encPath = path.join(dir, 'accounts.vmp.enc');
+        const rawBytes = fs.readFileSync(encPath);
+        assert.equal(rawBytes.includes(Buffer.from('at-secret-123')), false);
+
+        // Cold reopen reads back exact state.
+        const store2 = createPlanStore({ directory: dir });
+        const readBack = await store2.transaction(state => state);
+        assert.equal(readBack.activeId, profileId);
+        assert.equal(readBack.profiles[0].session.accessToken, 'at-secret-123');
+        await store2.close();
+
+        // Corrupt file fails closed without overwriting.
+        fs.writeFileSync(encPath, Buffer.from('CORRUPTED_DATA'));
+        const store3 = createPlanStore({ directory: dir });
+        await assert.rejects(
+            () => store3.transaction(state => state),
+            err => err?.code === 'PLAN_STORAGE_UNREADABLE'
+        );
+        assert.equal(fs.readFileSync(encPath, 'utf8'), 'CORRUPTED_DATA');
+        await store3.close();
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('3. Zero-dependency OAuth PKCE callback and RS256 JWKS verification', async () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'k1', use: 'sig', alg: 'RS256' };
+    const issuer = 'https://auth.openai.com';
+    let capturedNonce = null;
+
+    const mockFetch = async (url, init) => {
+        if (url === issuer + '/.well-known/openid-configuration') {
+            return new Response(JSON.stringify({
+                issuer,
+                authorization_endpoint: issuer + '/oauth/authorize',
+                token_endpoint: issuer + '/oauth/token',
+                jwks_uri: issuer + '/jwks',
+                revocation_endpoint: issuer + '/revoke'
+            }), { status: 200 });
+        }
+        if (url === issuer + '/jwks') {
+            return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
+        }
+        if (url === issuer + '/oauth/token') {
+            assert.equal(init.method, 'POST');
+            const now = Math.floor(Date.now() / 1000);
+            const idToken = signRs256Jwt(
+                { alg: 'RS256', kid: 'k1', typ: 'JWT' },
+                {
+                    iss: issuer,
+                    sub: 'usr_12345',
+                    aud: 'client_vmp_99',
+                    exp: now + 3600,
+                    iat: now - 5,
+                    nonce: capturedNonce,
+                    email: 'user@example.com'
+                },
+                privateKey
+            );
+            return new Response(JSON.stringify({
+                access_token: 'access-tok-ok',
+                refresh_token: 'refresh-tok-ok',
+                id_token: idToken,
+                token_type: 'Bearer',
+                expires_in: 3600,
+                scope: 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct'
+            }), { status: 200 });
+        }
+        throw new Error('Unexpected URL: ' + url);
+    };
+
+    const controller = new AbortController();
+    const grant = await signIn({
+        hostId: 'urn:uuid:' + crypto.randomUUID(),
+        signal: controller.signal,
+        fetchImpl: mockFetch,
+        openBrowser: async authUrl => {
+            const parsed = new URL(authUrl);
+            assert.equal(parsed.origin + parsed.pathname, issuer + '/oauth/authorize');
+            assert.equal(parsed.searchParams.has('ext_agent_host_id'), false);
+            const state = parsed.searchParams.get('state');
+            capturedNonce = parsed.searchParams.get('nonce');
+            const redirectUri = parsed.searchParams.get('redirect_uri');
+            const cb = new URL(redirectUri);
+            cb.searchParams.set('state', state);
+            cb.searchParams.set('code', 'auth_code_xyz');
+            cb.searchParams.set('client_id', 'client_vmp_99');
+            const res = await fetch(cb.href);
+            assert.equal(res.status, 200);
+        }
+    });
+
+    assert.equal(grant.clientId, 'client_vmp_99');
+    assert.equal(grant.subject, 'usr_12345');
+    assert.equal(grant.email, 'user@example.com');
+    assert.equal(grant.accessToken, 'access-tok-ok');
+
+    // Tampered token must be rejected.
+    const parts = grant.idToken.split('.');
+    const tampered = `${parts[0]}.${parts[1]}.invalid_signature`;
+    assert.throws(
+        () => verifyJwtWithJwks(tampered, [jwk], { issuer, audience: 'client_vmp_99' }),
+        err => err?.code === 'PLAN_IDENTITY_UNCONFIRMED'
+    );
+});
+
+test('4. Responses SSE collector ignores unknown events and rejects incomplete streams', () => {
+    const stream = createPlanEventStream();
+    const sse = [
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1"}}\n\n',
+        'event: response.queued\ndata: {"type":"response.queued","response":{"id":"resp_1"}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"你好，"}\n\n',
+        'event: response.output_text.annotation.added\ndata: {"type":"response.output_text.annotation.added","annotation":{"type":"url"}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"测试用户"}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"你好，"},{"type":"output_text","text":"测试用户"}]}]}}\n\n',
+        'data: [DONE]\n\n'
+    ].join('');
+    stream.push(Buffer.from(sse, 'utf8'));
+    const done = stream.finish();
+    assert.equal(done.completed, true);
+    assert.equal(done.text, '你好，测试用户');
+
+    // Premature termination without response.completed must fail.
+    const broken = createPlanEventStream();
+    broken.push(Buffer.from(
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"half"}\n\n',
+        'utf8'
+    ));
+    assert.throws(() => broken.finish(), err => err?.code === 'PLAN_MISSING_COMPLETION');
+});
+
+test('5. VCPChat typical request compatibility & listModels caching', async () => {
+    // Typical VCPChat payload with sampling params, name field, multi-part text array.
+    const projected = projectTextRequest({
+        model: 'gpt-5-mini',
+        stream: true,
+        temperature: 0.7,
+        top_p: 0.95,
+        max_tokens: 4096,
+        stream_options: { include_usage: true },
+        messages: [
+            { role: 'system', content: '你是示例助手。' },
+            { role: 'user', name: '测试用户', content: [{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] },
+            { role: 'assistant', content: '' },
+            { role: 'user', content: '继续' }
+        ]
+    });
+    assert.equal(projected.request.instructions, undefined);
+    assert.equal(projected.request.input.length, 3);
+    assert.deepEqual(projected.request.input[0], { role: 'developer', content: '你是示例助手。' });
+    assert.equal(projected.request.input[1].content, '第一段\n第二段');
+    assert.ok(projected.omitted.includes('temperature'));
+    assert.ok(projected.omitted.includes('max_tokens'));
+
+    // Explicit cache split marker splits system text into separate developer messages.
+    const splitProjected = projectTextRequest({
+        model: 'gpt-5-mini',
+        stream: true,
+        messages: [
+            { role: 'system', content: '静态前缀\n<!-- VMP_CACHE_SPLIT -->\n动态尾部' },
+            { role: 'user', content: '你好' }
+        ]
+    });
+    assert.equal(splitProjected.request.instructions, undefined);
+    assert.deepEqual(splitProjected.request.input, [
+        { role: 'developer', content: '静态前缀' },
+        { role: 'developer', content: '动态尾部' },
+        { role: 'user', content: '你好' }
+    ]);
+
+    // Native tools must still be rejected in text-only mode.
+    assert.throws(() => projectTextRequest({
+        model: 'gpt-5-mini',
+        stream: false,
+        tools: [{ type: 'function', function: { name: 'foo' } }],
+        messages: [{ role: 'user', content: 'hi' }]
+    }), err => err?.code === 'PLAN_UNSUPPORTED_PARAMETER');
+
+    // Catalog caching: consecutive calls should hit remote once unless force=true.
+    let catalogCalls = 0;
+    const connCtrl = new AbortController();
+    const provider = createPlanProvider({
+        ProviderError,
+        connection: {
+            signal: connCtrl.signal,
+            isReady: () => true,
+            async getCatalog() {
+                catalogCalls++;
+                return {
+                    models: [
+                        { slug: 'gpt-5-mini', display_name: 'GPT-5 Mini', visibility: 'list', context_window: 128000 }
+                    ]
+                };
+            },
+            async *openText() {
+                yield { type: 'delta', text: 'OK' };
+                yield { type: 'completed', text: 'OK', usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } };
+            }
+        }
+    });
+
+    const sig = new AbortController().signal;
+    await provider.adapter.listModels({ signal: sig });
+    await provider.adapter.listModels({ signal: sig });
+    assert.equal(catalogCalls, 1);
+
+    await provider.adapter.listModels({ signal: sig, force: true });
+    assert.equal(catalogCalls, 2);
+    provider.owner.close();
+});
+
+test('6. End-to-end VMP local-personal flow: catalog, visibility, stream/non-stream, persistence, no fallback', async () => {
+    const dir = makeTempDir('vmp-runtime-');
+    const stateFile = path.join(dir, 'vmp-state.json');
+
+    try {
+        let catalogCalls = 0;
+        let inferenceCalls = 0;
+
+        // Synthetic VMPChatGPT service module using real createPlanProvider.
+        const createMockService = () => {
+            const descriptor = Object.freeze({
+                version: 1,
+                providerId: 'chatgpt-plan',
+                serviceName: 'VMPChatGPT',
+                displayName: 'VMP ChatGPT 订阅',
+                toolMode: 'text-only'
+            });
+            return Object.freeze({
+                descriptor,
+                async attachVmp({ ProviderError: PE, omitSampling = true }) {
+                    const ctrl = new AbortController();
+                    const plan = createPlanProvider({
+                        ProviderError: PE,
+                        omitSampling,
+                        connection: {
+                            signal: ctrl.signal,
+                            isReady: () => true,
+                            async getCatalog() {
+                                catalogCalls++;
+                                return {
+                                    models: [
+                                        { slug: 'gpt-5-mini', display_name: 'GPT-5 Mini', visibility: 'list', context_window: 128000 },
+                                        { slug: 'gpt-5-pro', display_name: 'GPT-5 Pro', visibility: 'list', context_window: 200000 }
+                                    ]
+                                };
+                            },
+                            async *openText(req) {
+                                inferenceCalls++;
+                                const reply = `reply#${inferenceCalls}:${req.model}`;
+                                yield { type: 'delta', text: reply };
+                                yield {
+                                    type: 'completed',
+                                    text: reply,
+                                    usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 }
+                                };
+                            }
+                        }
+                    });
+                    return Object.freeze({
+                        descriptor,
+                        get modelProvider() { return plan.adapter; },
+                        management: Object.freeze({
+                            status: () => Object.freeze({
+                                phase: 'connected',
+                                ready: true,
+                                signedIn: true,
+                                planEnabled: true,
+                                omitSampling,
+                                accounts: []
+                            }),
+                            models: () => plan.owner.catalogView(),
+                            refreshModels: async () => {
+                                await plan.adapter.listModels({ signal: AbortSignal.timeout(5000), force: true });
+                                return plan.owner.catalogView();
+                            },
+                            testInference: async ({ model } = {}) => {
+                                const target = model || 'gpt-5-mini';
+                                const s = AbortSignal.timeout(5000);
+                                const res = await plan.adapter.generate({
+                                    model: target,
+                                    stream: false,
+                                    messages: [{ role: 'user', content: 'Reply OK' }],
+                                    signal: s
+                                }, { signal: s });
+                                const json = await res.json();
+                                return {
+                                    model: target,
+                                    latencyMs: 5,
+                                    usage: json.usage,
+                                    preview: json.choices[0].message.content
+                                };
+                            }
+                        }),
+                        detach: async () => {
+                            ctrl.abort();
+                            plan.owner.close();
+                            return true;
+                        }
+                    });
+                }
+            });
+        };
+
+        const mockService = createMockService();
+        const pluginManager = new EventEmitter();
+        pluginManager.serviceModules = new Map([
+            ['VMPChatGPT', {
+                manifest: {
+                    name: 'VMPChatGPT',
+                    version: '0.1.0-pre.2',
+                    pluginType: 'service',
+                    communication: { protocol: 'direct' },
+                    vmpProvider: { version: 1, providerId: 'chatgpt-plan' }
+                },
+                module: mockService
+            }]
+        ]);
+        pluginManager.getServiceModule = name => pluginManager.serviceModules.get(name)?.module ?? null;
+
+        // Create runtime with default local-personal policy (no vmpApplication needed).
+        const runtime = createVmpRuntime({ pluginManager, stateFile });
+        assert.equal(runtime.management.status().applicationConfigured, true);
+
+        await runtime.management.enable('chatgpt-plan');
+        const baseCatalog = { object: 'list', data: [{ id: 'gpt-4o', object: 'model', owned_by: 'new-api' }] };
+        const extended = await runtime.host.extendCatalog(baseCatalog, {}, new AbortController().signal);
+        assert.equal(extended.data.length, 3);
+        assert.equal(extended.data[0].id, 'gpt-4o');
+        assert.equal(extended.data[1].id, 'vmp/chatgpt-plan/gpt-5-mini');
+        assert.equal(extended.data[2].id, 'vmp/chatgpt-plan/gpt-5-pro');
+
+        // Hide one model and verify /v1/models filters it out and bindExtension rejects it.
+        runtime.management.setModelVisibility('chatgpt-plan', 'gpt-5-pro', false);
+        const filtered = await runtime.host.extendCatalog(baseCatalog, {}, new AbortController().signal);
+        assert.equal(filtered.data.length, 2);
+        assert.equal(filtered.data.some(m => m.id === 'vmp/chatgpt-plan/gpt-5-pro'), false);
+        await assert.rejects(
+            () => runtime.host.bindExtension({
+                req: {},
+                model: 'vmp/chatgpt-plan/gpt-5-pro',
+                signal: new AbortController().signal
+            }),
+            err => err?.code === 'PROVIDER_MODEL_UNAVAILABLE'
+        );
+
+        // Bind and run streaming + tool continuation on the same binding.
+        const reqCtrl = new AbortController();
+        const binding = await runtime.host.bindExtension({
+            req: {},
+            model: 'vmp/chatgpt-plan/gpt-5-mini',
+            signal: reqCtrl.signal
+        });
+        assert.equal(binding.toolMode, 'text-only');
+
+        // Turn 1: streaming
+        const streamRes = await binding.transport(null, {
+            body: JSON.stringify({
+                model: 'vmp/chatgpt-plan/gpt-5-mini',
+                stream: true,
+                temperature: 0.8,
+                messages: [{ role: 'user', content: '查一下天气' }]
+            }),
+            signal: reqCtrl.signal
+        });
+        assert.equal(streamRes.status, 200);
+        const streamText = await streamRes.text();
+        assert.ok(streamText.includes('reply#1:gpt-5-mini'));
+        assert.ok(streamText.includes('data: [DONE]'));
+
+        // Turn 2: non-streaming tool continuation on same binding
+        const contRes = await binding.transport(null, {
+            body: JSON.stringify({
+                model: 'vmp/chatgpt-plan/gpt-5-mini',
+                stream: false,
+                messages: [
+                    { role: 'user', content: '查一下天气' },
+                    { role: 'assistant', content: '已调用工具' },
+                    { role: 'user', content: '工具结果：晴 22C' }
+                ]
+            }),
+            signal: reqCtrl.signal
+        });
+        const contJson = await contRes.json();
+        assert.equal(contJson.choices[0].message.content, 'reply#2:gpt-5-mini');
+        binding.release();
+
+        // Catalog caching verified: 2 inferences + 2 catalog merges only fetched remote once.
+        assert.equal(catalogCalls, 1);
+
+        // Admin service manual testInference & stats check.
+        const admin = createAdminService(runtime.management);
+        admin.start('chatgpt-plan', { action: 'testInference', model: 'gpt-5-mini' });
+        await new Promise(r => setTimeout(r, 40));
+        const adminList = admin.list();
+        const card = adminList.providers.find(p => p.providerId === 'chatgpt-plan');
+        assert.equal(card.operation.ok, true);
+        assert.equal(card.operation.testResult.model, 'gpt-5-mini');
+        assert.equal(card.stats.succeeded, 3);
+        admin.close();
+
+        // Close runtime, then restart a new runtime and verify persistence + auto-restore!
+        await runtime.close();
+        const runtime2 = createVmpRuntime({ pluginManager, stateFile });
+        await runtime2.management.restore();
+        const restoredList = runtime2.management.list();
+        assert.equal(restoredList[0].enabled, true);
+        assert.deepEqual(restoredList[0].hiddenModels, ['gpt-5-pro']);
+
+        // Direct chat after restart WITHOUT prior /v1/models call must auto-refresh and succeed.
+        const binding2 = await runtime2.host.bindExtension({
+            req: {},
+            model: 'vmp/chatgpt-plan/gpt-5-mini',
+            signal: new AbortController().signal
+        });
+        const resAfterRestart = await binding2.transport(null, {
+            body: JSON.stringify({
+                model: 'vmp/chatgpt-plan/gpt-5-mini',
+                stream: false,
+                messages: [{ role: 'user', content: '重启后首句' }]
+            }),
+            signal: new AbortController().signal
+        });
+        const jsonAfterRestart = await resAfterRestart.json();
+        assert.ok(jsonAfterRestart.choices[0].message.content.includes('gpt-5-mini'));
+        binding2.release();
+
+        // Disable provider: extension model must fail explicitly, never fall back.
+        await runtime2.management.disable('chatgpt-plan');
+        await assert.rejects(
+            () => runtime2.host.bindExtension({
+                req: {},
+                model: 'vmp/chatgpt-plan/gpt-5-mini',
+                signal: new AbortController().signal
+            }),
+            err => err?.code === 'PROVIDER_NOT_REGISTERED'
+        );
+
+        await runtime2.close();
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('7. planProxy normalizes proxy formats and resolves cleanly', () => {
+    assert.equal(normalizeProxyUrl('127.0.0.1:7890'), 'http://127.0.0.1:7890/');
+    assert.equal(
+        normalizeProxyUrl('http=127.0.0.1:7890;https=127.0.0.1:7890'),
+        'http://127.0.0.1:7890/'
+    );
+    assert.equal(normalizeProxyUrl('http=127.0.0.1:7890'), 'http://127.0.0.1:7890/');
+    assert.equal(normalizeProxyUrl(''), null);
+    assert.equal(normalizeProxyUrl('ftp://127.0.0.1:21'), null);
+    const resolved = resolveProxyUrl();
+    assert.ok(resolved === null || resolved.startsWith('http://') || resolved.startsWith('https://'));
+});
+
+test('8. VMP restores enabled provider after out-of-order plugin initialization via tools_changed', async () => {
+    const dir = makeTempDir('vmp-order-');
+    const stateFile = path.join(dir, 'vmp-state.json');
+    fs.writeFileSync(stateFile, JSON.stringify({
+        providers: {
+            'chatgpt-plan': {
+                enabled: true,
+                omitSampling: true,
+                hiddenModels: []
+            }
+        }
+    }), 'utf8');
+
+    const pluginManager = new EventEmitter();
+    pluginManager.serviceModules = new Map();
+    pluginManager.getServiceModule = name => pluginManager.serviceModules.get(name)?.module ?? null;
+
+    let attached = false;
+    const descriptor = Object.freeze({
+        version: 1,
+        providerId: 'chatgpt-plan',
+        serviceName: 'VMPChatGPT',
+        displayName: 'VMP ChatGPT 订阅',
+        toolMode: 'text-only'
+    });
+    const fakeProvider = Object.freeze({
+        descriptor,
+        async attachVmp() {
+            attached = true;
+            return Object.freeze({
+                descriptor,
+                get modelProvider() { return null; },
+                management: Object.freeze({
+                    status: () => Object.freeze({
+                        phase: 'disconnected',
+                        ready: false,
+                        signedIn: false,
+                        planEnabled: false,
+                        accounts: []
+                    })
+                }),
+                detach: async () => true
+            });
+        }
+    });
+
+    try {
+        // Initialize VMP BEFORE VMPChatGPT is registered in pluginManager.
+        vmpPlugin.initialize({}, { pluginManager, vmpStateFile: stateFile });
+        await new Promise(r => setTimeout(r, 30));
+        assert.equal(attached, false);
+
+        // Now VMPChatGPT becomes available and PluginManager emits tools_changed.
+        pluginManager.serviceModules.set('VMPChatGPT', {
+            manifest: {
+                name: 'VMPChatGPT',
+                version: '0.1.0-pre.2',
+                pluginType: 'service',
+                communication: { protocol: 'direct' },
+                vmpProvider: { version: 1, providerId: 'chatgpt-plan' }
+            },
+            module: fakeProvider
+        });
+        pluginManager.emit('tools_changed', { reason: 'local_reload' });
+        await new Promise(r => setTimeout(r, 50));
+
+        assert.equal(attached, true);
+    } finally {
+        await vmpPlugin.shutdown();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('9. cached_tokens and reasoning_tokens pass through stream and non-stream responses', async () => {
+    const upstreamUsage = {
+        input_tokens: 76200,
+        output_tokens: 1200,
+        total_tokens: 77400,
+        input_tokens_details: { cached_tokens: 37760 },
+        output_tokens_details: { reasoning_tokens: 184 }
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+        const sse = [
+            'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_u1"}}\n\n',
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}\n\n',
+            `event: response.completed\ndata: ${JSON.stringify({
+                type: 'response.completed',
+                response: {
+                    id: 'resp_u1',
+                    status: 'completed',
+                    output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'OK' }] }],
+                    usage: upstreamUsage
+                }
+            })}\n\n`,
+            'data: [DONE]\n\n'
+        ].join('');
+        return new Response(sse, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' }
+        });
+    };
+
+    try {
+        // Non-stream via streamPlanText -> createVcpPlanResponse
+        const req = { model: 'gpt-5-mini', input: [{ role: 'user', content: 'hi' }], store: false, stream: true };
+        const sig = new AbortController().signal;
+        const nonStreamRes = await createVcpPlanResponse({
+            model: 'gpt-5-mini',
+            stream: false,
+            signal: sig,
+            openText: opSig => streamPlanText('tok-123', req, opSig, { sessionId: 'vmp-s-0123456789abcdef0123456789abcdef' })
+        });
+        const nonStreamJson = await nonStreamRes.json();
+        assert.deepEqual(nonStreamJson.usage, {
+            prompt_tokens: 76200,
+            completion_tokens: 1200,
+            total_tokens: 77400,
+            prompt_tokens_details: { cached_tokens: 37760 },
+            completion_tokens_details: { reasoning_tokens: 184 }
+        });
+
+        // Stream final chunk
+        const streamRes = await createVcpPlanResponse({
+            model: 'gpt-5-mini',
+            stream: true,
+            signal: sig,
+            openText: opSig => streamPlanText('tok-123', req, opSig, { sessionId: 'vmp-s-0123456789abcdef0123456789abcdef' })
+        });
+        const streamText = await streamRes.text();
+        const dataLines = streamText.split('\n\n')
+            .filter(line => line.startsWith('data: ') && line !== 'data: [DONE]')
+            .map(line => JSON.parse(line.slice(6)));
+        const terminalChunk = dataLines.find(chunk => chunk.choices?.[0]?.finish_reason === 'stop');
+        assert.ok(terminalChunk);
+        assert.deepEqual(terminalChunk.usage, {
+            prompt_tokens: 76200,
+            completion_tokens: 1200,
+            total_tokens: 77400,
+            prompt_tokens_details: { cached_tokens: 37760 },
+            completion_tokens_details: { reasoning_tokens: 184 }
+        });
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('10. session_id header & prompt_cache_key affinity across turns/topic and isolation across topics', async () => {
+    const topicPathA = 'C:\\Example\\VCPChat\\AppData\\UserData\\_Agent_1\\topics\\topic_1001\\history.json';
+    const topicPathB = 'C:\\Example\\VCPChat\\AppData\\UserData\\_Agent_1\\topics\\topic_1002\\history.json';
+
+    const sidA1 = deriveSessionId({
+        model: 'gpt-6.3-astra',
+        input: [
+            { role: 'developer', content: `当前聊天记录文件路径: ${topicPathA}\n静态内容 v1` },
+            { role: 'user', content: '第一句' }
+        ]
+    });
+    const sidA2 = deriveSessionId({
+        model: 'gpt-6.3-astra',
+        input: [
+            { role: 'developer', content: `当前聊天记录文件路径: ${topicPathA}\n动态尾部变更` },
+            { role: 'user', content: '完全不同的后续内容' }
+        ]
+    });
+    const sidB = deriveSessionId({
+        model: 'gpt-6.3-astra',
+        input: [
+            { role: 'developer', content: `当前聊天记录文件路径: ${topicPathB}\n静态内容 v1` },
+            { role: 'user', content: '第一句' }
+        ]
+    });
+    assert.match(sidA1, /^vmp-s-[0-9a-f]{32}$/);
+    assert.equal(sidA1, sidA2);
+    assert.notEqual(sidA1, sidB);
+
+    const seenSessionIds = [];
+    const connCtrl = new AbortController();
+    const provider = createPlanProvider({
+        ProviderError,
+        connection: {
+            signal: connCtrl.signal,
+            isReady: () => true,
+            async getCatalog() {
+                return {
+                    models: [{ slug: 'gpt-5-mini', display_name: 'GPT-5 Mini', visibility: 'list', context_window: 128000 }]
+                };
+            },
+            async *openText(_req, _sig, options) {
+                seenSessionIds.push(options?.sessionId);
+                yield { type: 'delta', text: 'ok' };
+                yield {
+                    type: 'completed',
+                    text: 'ok',
+                    usage: {
+                        input_tokens: 100,
+                        output_tokens: 10,
+                        total_tokens: 110,
+                        input_tokens_details: { cached_tokens: 64, cache_write_tokens: 36 }
+                    }
+                };
+            }
+        }
+    });
+
+    const sig = new AbortController().signal;
+    await provider.adapter.listModels({ signal: sig });
+
+    // Same scope (turn 1 + tool continuation turn 2) must share identical sessionId even if system changes.
+    const scopeA = Object.freeze({});
+    const res1 = await provider.adapter.generate({
+        model: 'gpt-5-mini',
+        stream: false,
+        messages: [{ role: 'system', content: 'sys-v1' }, { role: 'user', content: 'topic A first' }],
+        signal: sig
+    }, { scope: scopeA, signal: sig });
+    await res1.json();
+
+    const res2 = await provider.adapter.generate({
+        model: 'gpt-5-mini',
+        stream: false,
+        messages: [{ role: 'system', content: 'sys-v2-different' }, { role: 'user', content: 'different tail' }],
+        signal: sig
+    }, { scope: scopeA, signal: sig });
+    await res2.json();
+
+    // New scope in same topic (same model + developer prefix + first user message) must reuse sessionId.
+    const scopeA2 = Object.freeze({});
+    const res3 = await provider.adapter.generate({
+        model: 'gpt-5-mini',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'sys-v1' },
+            { role: 'user', content: 'topic A first' },
+            { role: 'assistant', content: 'ok' },
+            { role: 'user', content: 'follow up' }
+        ],
+        signal: sig
+    }, { scope: scopeA2, signal: sig });
+    await res3.json();
+
+    // Different topic must produce a different sessionId.
+    const scopeB = Object.freeze({});
+    const res4 = await provider.adapter.generate({
+        model: 'gpt-5-mini',
+        stream: false,
+        messages: [{ role: 'system', content: 'sys-v1' }, { role: 'user', content: 'topic B completely different' }],
+        signal: sig
+    }, { scope: scopeB, signal: sig });
+    await res4.json();
+
+    assert.equal(seenSessionIds.length, 4);
+    for (const sid of seenSessionIds) {
+        assert.match(sid, /^vmp-s-[0-9a-f]{32}$/);
+    }
+    assert.equal(seenSessionIds[0], seenSessionIds[1]);
+    assert.equal(seenSessionIds[0], seenSessionIds[2]);
+    assert.notEqual(seenSessionIds[0], seenSessionIds[3]);
+    provider.owner.close();
+
+    // Outbound HTTP request must send BOTH session_id header (underscore) and prompt_cache_key in JSON body.
+    resetPromptCacheKeySupport();
+    let capturedHeaders = null;
+    let capturedBody = null;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+        capturedHeaders = init?.headers;
+        capturedBody = JSON.parse(init?.body || '{}');
+        const sse = [
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n',
+            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}}\n\n',
+            'data: [DONE]\n\n'
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+    try {
+        const events = [];
+        for await (const ev of streamPlanText(
+            'tok-abc',
+            { model: 'gpt-5-mini', input: [{ role: 'developer', content: 'sys' }, { role: 'user', content: 'hi' }], store: false, stream: true },
+            new AbortController().signal,
+            { sessionId: seenSessionIds[0] }
+        )) {
+            events.push(ev);
+        }
+        assert.equal(capturedHeaders?.session_id, seenSessionIds[0]);
+        assert.equal(Object.hasOwn(capturedHeaders || {}, 'session-id'), false);
+        assert.equal(capturedBody?.prompt_cache_key, seenSessionIds[0]);
+        assert.equal(capturedBody?.instructions, undefined);
+    } finally {
+        globalThis.fetch = originalFetch;
+        resetPromptCacheKeySupport();
+    }
+});
+
+test('11. One-time HTTP 400 fallback when upstream rejects prompt_cache_key', async () => {
+    resetPromptCacheKeySupport();
+    const sid = 'vmp-s-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const bodies = [];
+    const headersSeen = [];
+    const originalFetch = globalThis.fetch;
+    let callIndex = 0;
+
+    globalThis.fetch = async (_url, init) => {
+        callIndex++;
+        headersSeen.push(init?.headers);
+        bodies.push(JSON.parse(init?.body || '{}'));
+        if (callIndex === 1) {
+            return new Response(JSON.stringify({
+                error: {
+                    code: 'unknown_parameter',
+                    param: 'prompt_cache_key',
+                    message: "Unknown parameter: 'prompt_cache_key'."
+                }
+            }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        const sse = [
+            'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n',
+            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r_fb","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":50,"output_tokens":5,"total_tokens":55,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":50}}}}\n\n',
+            'data: [DONE]\n\n'
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    };
+
+    try {
+        assert.equal(isPromptCacheKeySupported(), true);
+        let completed = null;
+        for await (const ev of streamPlanText(
+            'tok-abc',
+            { model: 'gpt-5-mini', input: [{ role: 'user', content: 'hi' }], store: false, stream: true },
+            new AbortController().signal,
+            { sessionId: sid }
+        )) {
+            if (ev.type === 'completed') completed = ev;
+        }
+        assert.equal(callIndex, 2);
+        assert.equal(bodies[0].prompt_cache_key, sid);
+        assert.equal(Object.hasOwn(bodies[1], 'prompt_cache_key'), false);
+        assert.equal(headersSeen[0].session_id, sid);
+        assert.equal(headersSeen[1].session_id, sid);
+        assert.equal(isPromptCacheKeySupported(), false);
+        assert.equal(completed?.usage?.input_tokens_details?.cache_write_tokens, 50);
+
+        // Subsequent call must skip prompt_cache_key directly without extra round-trip.
+        for await (const _ev of streamPlanText(
+            'tok-abc',
+            { model: 'gpt-5-mini', input: [{ role: 'user', content: 'second' }], store: false, stream: true },
+            new AbortController().signal,
+            { sessionId: sid }
+        )) { /* consume */ }
+        assert.equal(callIndex, 3);
+        assert.equal(Object.hasOwn(bodies[2], 'prompt_cache_key'), false);
+        assert.equal(headersSeen[2].session_id, sid);
+    } finally {
+        globalThis.fetch = originalFetch;
+        resetPromptCacheKeySupport();
+    }
+});

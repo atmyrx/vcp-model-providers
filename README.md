@@ -1,0 +1,173 @@
+# VMP — VCP 模型供应商扩展 & ChatGPT 订阅插件
+
+> Vendor-neutral model provider extension for **VCPToolBox**, bundled with an official **OpenAI Sign in with ChatGPT (SIWC)** provider plugin. Zero VCPChat frontend changes. Zero external npm dependencies.
+
+这是一套面向 **VCPToolBox** 的第三方扩展插件组合：
+
+- **`VMP`（VMP 模型供应商管理）**：通用扩展模型供应商底座，负责目录增量分发、请求级严格绑定、启停与状态持久化、模型显隐开关以及管理面板入口（挂载于后台左侧 **「工具 & 插件」** 下）。虽然当前首发只附带了 ChatGPT 订阅供应商，但底层接口与具体厂商解耦，后续可按相同规范继续接入其他模型商或订阅源。
+- **`VMPChatGPT`（VMP ChatGPT 订阅）**：基于 OpenAI 官方 **Sign in with ChatGPT (SIWC)** 协议实现的订阅供应商插件，将你自己的 ChatGPT 套餐模型（如 `vmp/chatgpt-plan/gpt-6.3-astra`、`gpt-6.2-sol` 等）直接带进 VCPChat 原生模型下拉列表。
+
+---
+
+## 先说清楚：这是官方 SIWC，不是反代
+
+本项目 **不是逆向抓包，不是 Cookie 提取，也不是中转反代**：
+
+- 使用 OpenAI 官方 **Sign in with ChatGPT (SIWC)** 标准 **OAuth 2.0 + PKCE** 授权流程，浏览器跳转至 `https://auth.openai.com` 由用户亲自确认授权范围。
+- 授权完成后直连官方 `https://api.openai.com/v1/models` 与 `https://api.openai.com/v1/responses`，不经过任何第三方中转服务器。
+- 仅面向**本地个人 VCP 实例**使用，严禁将订阅额度改造为对外分发的通用 API 代理。
+- 现有普通 API 渠道（如 New API 或其他中转/官方接口）**原样保留、互不干扰**；扩展模型故障时显式报错，**绝不静默回退**到付费 API 渠道。
+
+---
+
+## 核心特性
+
+- **零 VCPChat 前端改动**：扩展模型通过 `/v1/models` 增量下发为 `vmp/<providerId>/<model>`，直接出现在 VCPChat 原生模型选择器中。
+- **零外部 npm 依赖**：`Plugin/VMPChatGPT/package.json` 的 `dependencies` 为空 `{}`：
+  - 凭据本地存储：Node 原生 `crypto` AES-256-GCM 原子加密文件（`accounts.vmp.enc`），损坏时 fail-closed 不覆盖。
+  - ID Token 验签：动态 OIDC Discovery + Node 原生 `crypto` RS256/ES256 JWKS 验签。
+  - 系统代理感知：自动读取环境变量代理或 Windows 注册表系统代理（复用宿主已装 `undici` 的 `ProxyAgent`）。
+  - 浏览器唤起：Windows 使用 `rundll32 url.dll,FileProtocolHandler` 安全传参，避免 `&` 截断 OAuth 查询串。
+- **GPT-6.2 / GPT-6.3 Prompt Caching 适配**：
+  - 将全部 `system` / `developer` 消息统一投影到 `input[]` 的 `role: "developer"`（避免 GPT-6.2/6.3 将顶层 `instructions` 视为不缓存的本轮附加字段）。
+  - 请求同步携带话题级稳定 `session_id` 请求头与 `prompt_cache_key`（若上游以 HTTP 400 拒绝 `prompt_cache_key`，自动安全回退为仅发送 `session_id` 请求头）。
+  - 支持 `<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分，把静态人格/工具规范与动态上下文拆成独立 `developer` 消息。
+  - 内置只记录哈希、不打印正文/凭据的 `[VMPChatGPT][cache]` 诊断日志，透传 `cached_tokens` / `cache_write_tokens` / `reasoning_tokens`。
+- **可逆最小宿主接线**：附带一键安装与卸载脚本，安装前自动逐字节备份宿主原件，支持 `--dry-run` 预检和 `--uninstall` 完整回滚。
+
+---
+
+## 架构概览
+
+```mermaid
+flowchart TD
+    UI["VCPChat 原生模型选择器\n(零前端改动)"] --> TB["VCPToolBox"]
+    TB -->|"普通模型 (原链路不变)"| API["原有 API / New API 等渠道"]
+    TB -->|"vmp/<providerId>/<model>"| VMP["VMP 模型供应商管理\n(modules/modelProvider + Plugin/VMP)"]
+    VMP --> GPT["VMPChatGPT 插件\n(零外部依赖)"]
+    VMP -.->|"可扩展其他供应商"| OTHER["未来其他模型商 / 订阅源"]
+    GPT --> OAUTH["OpenAI 官方 SIWC\nOAuth 2.0 + PKCE"]
+    GPT --> RESP["api.openai.com/v1/responses\n(SSE + Prompt Caching)"]
+```
+
+---
+
+## 环境要求
+
+- **Node.js** `>= 22.0.0`
+- 已部署的 **VCPToolBox**（含 `server.js`、`modules/chatCompletionHandler.js`、`AdminPanel-Vue/`）
+- 使用 `VMPChatGPT` 需拥有支持 SIWC 的 ChatGPT 订阅账号
+
+---
+
+## 安装与卸载
+
+### 1. 预检（不修改任何文件）
+
+```bash
+node scripts/install.mjs --target /path/to/VCPToolBox --dry-run
+```
+
+### 2. 一键安装
+
+```bash
+node scripts/install.mjs --target /path/to/VCPToolBox
+```
+
+脚本会自动完成：
+1. 复制 `Plugin/VMP/`、`Plugin/VMPChatGPT/`、`modules/modelProvider/`；
+2. 挂载管理面板组件至 `AdminPanel-Vue/src/pluginPanels/`；
+3. 将原始 `server.js`、`modules/chatCompletionHandler.js`、`Sidebar.vue`、`PluginConfig.vue` 逐字节备份至 `<VCPToolBox>/.vmp-backup/` 并写入最小可逆接线；
+4. 执行 `node --check` 语法校验并触发 `scripts/ensure_admin_panel.js --force` 重建管理面板（可加 `--skip-build` 跳过）。
+
+安装完成后**手动重启 VCPToolBox** 即可。
+
+### 3. 一键卸载 / 回滚
+
+```bash
+node scripts/install.mjs --target /path/to/VCPToolBox --uninstall
+```
+
+脚本会校验 `.vmp-backup/manifest.json` 里的 SHA-256 哈希，逐字节还原 4 个宿主文件，并移除 VMP 相关插件与面板目录。
+
+---
+
+## 使用步骤
+
+1. 打开 VCPToolBox Web 管理面板，在左侧 **「工具 & 插件」** 下进入 **「VMP 模型供应商管理」**。
+2. 在 **VMP ChatGPT 订阅** 卡片中启用供应商，点击 **Continue with ChatGPT**。
+3. 在弹出的 OpenAI 官方授权页确认允许本地 VCP 使用你的 ChatGPT 套餐额度。
+4. 授权完成后，管理页会拉取可用模型目录（支持搜索、勾选是否对外展示、手动“测试推理”以及刷新目录）。
+5. 切回 VCPChat，在任意 Agent 的原生模型下拉列表中选择 `vmp/chatgpt-plan/...` 即可开始对话（原有的人格、日记、OneRing 与 VCP 文本工具调用全部照常运行）。
+
+---
+
+## 进阶：优化 Agent Prompt Caching 命中率
+
+GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Agent/<名称>.txt` 前半段是纯静态人设与工具规范、后半段包含会随每轮变化的内容（如实时时间、`{{VarForum}}`、`[[OneRing]]`、`{{AgentSoul}}`、以及 `toolbox_map.json` 中的动态折叠工具箱），可以在静动态分界处插入一行标记：
+
+```markdown
+<!-- VMP_CACHE_SPLIT -->
+```
+
+`VMPChatGPT` 会在发送前自动于该标记处切分成两条独立的 `developer` 消息（同时移除标记本身），让前半段静态主体在跨消息追问时也能稳定命中缓存。
+
+### 实测参考（`vmp/chatgpt-plan/gpt-6.3-astra`，同 2 条消息 + 1 次工具调用）
+
+| 阶段 | 工具续写缓存命中 | 跨消息缓存命中 | 未缓存总输入 |
+| :--- | :---: | :---: | :---: |
+| 修复前基线 | 1,718 / 58,491 (`2.9%`) | 0 / 59,055 (`0%`) | 174,891 |
+| `developer` 消息化 + `prompt_cache_key` | 57,998 / 58,220 (`99.6%`) | 0 / 58,228 (`0%`) | 116,372 |
+| + 移出 6 个动态工具箱至分隔线下 | 57,926 / 58,148 (`99.6%`) | 21,888 / 58,509 (`37.4%`) | **94,693 (-45.9%)** |
+
+> 注：以上数据来自本机 `ModelTrajectory` 与上游返回的 `usage.input_tokens_details.cached_tokens`。若希望跨消息命中进一步抬升，也可评估 VCP 原生的 `[[VCPStaticFold::Full]]` / `Lite`（代价是关闭按问法动态语义折叠）。
+
+---
+
+## 扩展新的模型供应商
+
+`VMP` 对外通过 `service` / `direct` 插件契约发现供应商。新增一个供应商插件只需在 `plugin-manifest.json` 中声明 `vmpProvider` 字段，并导出：
+
+- `descriptor`：`{ version: 1, providerId, serviceName, displayName, toolMode }`
+- `attachVmp({ ProviderError, omitSampling })`：返回包含 `modelProvider`（实现 `isReady`、`listModels`、`generate`）、`management` 与 `detach()` 的受控句柄。
+
+详细参考 `Plugin/VMPChatGPT/index.js` 与 `Plugin/VMPChatGPT/lib/planProvider.js`。
+
+---
+
+## 运行自测
+
+```bash
+npm test
+```
+
+包含 11 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退）以及安装/幂等重跑/逐字节卸载测试。
+
+---
+
+## 目录结构
+
+```text
+vcp-model-providers/
+├── Plugin/
+│   ├── VMP/                  # 通用模型供应商管理插件 & 管理页 Vue 组件
+│   └── VMPChatGPT/           # 官方 SIWC ChatGPT 订阅插件（零外部依赖）
+├── modules/
+│   └── modelProvider/        # 宿主无关的供应商注册表、目录协调与请求绑定模块
+├── scripts/
+│   └── install.mjs           # 一键安装 / 预检 / 卸载回滚脚本
+├── tests/
+│   ├── vmp040.test.js        # 11 项核心离线测试
+│   └── installer.test.mjs    # 安装与逐字节回滚测试
+├── LICENSE
+├── README.md
+└── package.json
+```
+
+---
+
+## 声明与协议
+
+- 本项目为社区第三方插件，与 OpenAI 及 VCP 官方无隶属关系。
+- 请遵守 OpenAI 服务条款与 SIWC 使用边界，仅将订阅授权用于个人本地应用，**切勿**用于共享反代或商业转售。
+- 以 [MIT License](LICENSE) 开源。
