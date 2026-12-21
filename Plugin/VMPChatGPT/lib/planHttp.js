@@ -319,7 +319,12 @@ async function* streamResponseBytes(accessToken, request, signal, options = {}) 
         op.signal.throwIfAborted();
         if (!received) fail('PLAN_EMPTY_STREAM');
     } catch (error) {
-        throw op.translate(error);
+        const translated = op.translate(error);
+        const cause = error?.cause?.code || error?.code || error?.name || 'unknown';
+        console.warn(
+            `[VMPChatGPT][err] model=${request?.model ?? '?'} code=${translated?.code ?? 'UNKNOWN'} status=${translated?.status ?? 'none'} cause=${cause}`
+        );
+        throw translated;
     } finally {
         op.close();
     }

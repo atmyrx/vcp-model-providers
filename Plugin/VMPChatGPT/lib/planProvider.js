@@ -133,7 +133,7 @@ function textContent(content) {
 // The trusted host owns the final conversation and message roles.
 // This provider performs wire-format adaptation only. It never reads
 // agent files, executes tools or searches memory on its own.
-function projectTextRequest(request, { omitSampling = true, reasoningLevels = [] } = {}) {
+function projectTextRequest(request, { omitSampling = true, reasoningLevels = [], deferredInsertIndex = null } = {}) {
     if (!request || typeof request !== 'object' || Array.isArray(request) ||
         typeof request.model !== 'string' || !SLUG.test(request.model) ||
         typeof request.stream !== 'boolean' ||
@@ -156,6 +156,8 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
     }
 
     const input = [];
+    const deferredDynamic = [];
+    let seenConversation = false;
     let chars = 0;
     let hasUser = false;
 
@@ -180,7 +182,20 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
             // GPT-6.2/6.3 treat top-level instructions as post-input and uncacheable.
             // Place all system/developer text into input[] as developer items and
             // honor explicit cache split markers as clean message boundaries.
-            if (text.includes(CACHE_SPLIT_MARKER)) {
+            // For leading system messages, defer pieces after the split marker until
+            // after committed conversation history so dynamic blocks do not break
+            // the [static persona + history] prompt cache prefix across turns.
+            if (!seenConversation && text.includes(CACHE_SPLIT_MARKER)) {
+                const pieces = text.split(CACHE_SPLIT_MARKER)
+                    .map(piece => piece.trim())
+                    .filter(trimmed => trimmed.length > 0);
+                if (pieces.length >= 1) {
+                    input.push(Object.freeze({ role: 'developer', content: pieces[0] }));
+                }
+                for (let i = 1; i < pieces.length; i++) {
+                    deferredDynamic.push(Object.freeze({ role: 'developer', content: pieces[i] }));
+                }
+            } else if (text.includes(CACHE_SPLIT_MARKER)) {
                 for (const piece of text.split(CACHE_SPLIT_MARKER)) {
                     const trimmed = piece.trim();
                     if (trimmed.length) {
@@ -193,6 +208,7 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
             break;
         case 'assistant':
         case 'user':
+            seenConversation = true;
             if (row.role === 'user' && text.trim()) hasUser = true;
             input.push(Object.freeze({ role: row.role, content: text }));
             break;
@@ -202,6 +218,38 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
     }
 
     if (!hasUser) reject('PLAN_INVALID_REQUEST');
+
+    let appliedInsertIndex = null;
+    if (deferredDynamic.length > 0) {
+        if (Number.isSafeInteger(deferredInsertIndex) && deferredInsertIndex >= 0) {
+            appliedInsertIndex = Math.min(deferredInsertIndex, input.length);
+        } else {
+            let leadingDevCount = 0;
+            while (leadingDevCount < input.length && input[leadingDevCount].role === 'developer') {
+                leadingDevCount++;
+            }
+            let firstNonLeadingDevIdx = -1;
+            for (let i = leadingDevCount; i < input.length; i++) {
+                if (input[i].role === 'developer') {
+                    firstNonLeadingDevIdx = i;
+                    break;
+                }
+            }
+            if (firstNonLeadingDevIdx !== -1) {
+                appliedInsertIndex = firstNonLeadingDevIdx;
+            } else {
+                let lastUserIdx = -1;
+                for (let i = input.length - 1; i >= 0; i--) {
+                    if (input[i].role === 'user') {
+                        lastUserIdx = i;
+                        break;
+                    }
+                }
+                appliedInsertIndex = lastUserIdx !== -1 ? lastUserIdx : input.length;
+            }
+        }
+        input.splice(appliedInsertIndex, 0, ...deferredDynamic);
+    }
 
     const projected = {
         model: request.model,
@@ -221,7 +269,8 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
 
     return Object.freeze({
         request: Object.freeze(projected),
-        omitted: Object.freeze(omitted)
+        omitted: Object.freeze(omitted),
+        deferredInsertIndex: appliedInsertIndex
     });
 }
 
@@ -244,6 +293,7 @@ function createPlanProvider({
     const controller = new AbortController();
     const lifetime = AbortSignal.any([controller.signal, connection.signal]);
     const scopeSessions = new WeakMap();
+    const scopeInsertIndices = new WeakMap();
     const lastFingerprints = new Map();
     let catalog = null;
     let cachedModels = null;
@@ -365,14 +415,22 @@ function createPlanProvider({
         }
 
         try {
+            const scope = requestLifetime?.scope;
+            const lockedInsertIndex = (scope && typeof scope === 'object')
+                ? (scopeInsertIndices.get(scope) ?? null)
+                : null;
             const projection = projectTextRequest(request, {
                 omitSampling,
-                reasoningLevels: capability.reasoningLevels
+                reasoningLevels: capability.reasoningLevels,
+                deferredInsertIndex: lockedInsertIndex
             });
+            if (scope && typeof scope === 'object' && lockedInsertIndex === null &&
+                Number.isSafeInteger(projection.deferredInsertIndex)) {
+                scopeInsertIndices.set(scope, projection.deferredInsertIndex);
+            }
             lastOmitted = projection.omitted;
             active.throwIfAborted();
 
-            const scope = requestLifetime?.scope;
             let sessionId;
             if (scope && typeof scope === 'object') {
                 sessionId = scopeSessions.get(scope);

@@ -1,6 +1,6 @@
 'use strict';
 
-const { createWindowsPlanStore } = require('./lib/planStore');
+const { createDefaultPlanStore } = require('./lib/planStore');
 const { createPlanAccounts } = require('./lib/planAccounts');
 const { createPlanProvider } = require('./lib/planProvider');
 
@@ -87,7 +87,7 @@ async function attachVmp({ version, ProviderError, onChange, omitSampling = true
     }
 
     try {
-        const store = createWindowsPlanStore();
+        const store = createDefaultPlanStore();
         record.accounts = createPlanAccounts({ store, onChange: changed });
         await record.accounts.initialize();
         if (!current()) throw failure('PROVIDER_CHANGED');

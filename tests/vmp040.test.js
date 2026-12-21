@@ -1135,3 +1135,161 @@ test('12. Model default reasoning_effort, suffix variant expansion, hidden propa
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('13. Deferred dynamic developer block preserves immutable history prefix across turns and stays locked across tool continuations', async () => {
+    const planStore = require('../Plugin/VMPChatGPT/lib/planStore');
+    assert.equal(planStore.createDefaultPlanStore, planStore.createWindowsPlanStore);
+
+    // 1. With MemoryThinkingTray (non-leading developer message): deferred dynamic block
+    // lands right before the tray, keeping [static persona + committed history] untouched.
+    const withTray1 = projectTextRequest({
+        model: 'gpt-6.3-astra',
+        stream: true,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'system', content: '[系统提示:] TRAY-1' },
+            { role: 'assistant', content: 'a2' },
+            { role: 'user', content: 'u2' }
+        ]
+    });
+    assert.deepEqual(withTray1.request.input, [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'developer', content: 'DYN-1' },
+        { role: 'developer', content: '[系统提示:] TRAY-1' },
+        { role: 'assistant', content: 'a2' },
+        { role: 'user', content: 'u2' }
+    ]);
+    assert.equal(withTray1.deferredInsertIndex, 3);
+
+    const withTray2 = projectTextRequest({
+        model: 'gpt-6.3-astra',
+        stream: true,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-2' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'assistant', content: 'a2' },
+            { role: 'user', content: 'u2' },
+            { role: 'system', content: '[系统提示:] TRAY-2' },
+            { role: 'assistant', content: 'a3' },
+            { role: 'user', content: 'u3' }
+        ]
+    });
+    assert.deepEqual(withTray2.request.input, [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'assistant', content: 'a2' },
+        { role: 'user', content: 'u2' },
+        { role: 'developer', content: 'DYN-2' },
+        { role: 'developer', content: '[系统提示:] TRAY-2' },
+        { role: 'assistant', content: 'a3' },
+        { role: 'user', content: 'u3' }
+    ]);
+    // Committed prefix [STATIC, u1, a1] is identical across turns even though DYN & TRAY changed.
+    assert.deepEqual(withTray2.request.input.slice(0, 3), withTray1.request.input.slice(0, 3));
+
+    // 2. Without tray: lock deferredInsertIndex across tool continuations in the same scope,
+    // then slide forward cleanly on the next user turn (new scope).
+    const seenInputs = [];
+    const connCtrl = new AbortController();
+    const provider = createPlanProvider({
+        ProviderError,
+        connection: {
+            signal: connCtrl.signal,
+            isReady: () => true,
+            async getCatalog() {
+                return {
+                    models: [{ slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra', visibility: 'list', context_window: 400000 }]
+                };
+            },
+            async *openText(req) {
+                seenInputs.push(req.input);
+                yield { type: 'delta', text: 'ok' };
+                yield { type: 'completed', text: 'ok', usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 } };
+            }
+        }
+    });
+
+    const sig = new AbortController().signal;
+    await provider.adapter.listModels({ signal: sig });
+
+    const scopeA = Object.freeze({});
+    const r1 = await provider.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'user', content: 'u2' }
+        ],
+        signal: sig
+    }, { scope: scopeA, signal: sig });
+    await r1.json();
+
+    const r2 = await provider.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'user', content: 'u2' },
+            { role: 'assistant', content: 'a2_tool' },
+            { role: 'user', content: 'u_tool_res' }
+        ],
+        signal: sig
+    }, { scope: scopeA, signal: sig });
+    await r2.json();
+
+    const scopeB = Object.freeze({});
+    const r3 = await provider.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-2' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'user', content: 'u2' },
+            { role: 'assistant', content: 'a2_final' },
+            { role: 'user', content: 'u3' }
+        ],
+        signal: sig
+    }, { scope: scopeB, signal: sig });
+    await r3.json();
+
+    assert.deepEqual(seenInputs[0], [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'developer', content: 'DYN-1' },
+        { role: 'user', content: 'u2' }
+    ]);
+    assert.deepEqual(seenInputs[1], [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'developer', content: 'DYN-1' },
+        { role: 'user', content: 'u2' },
+        { role: 'assistant', content: 'a2_tool' },
+        { role: 'user', content: 'u_tool_res' }
+    ]);
+    // Full R1 input stays an exact prefix of R2 during the same tool loop.
+    assert.deepEqual(seenInputs[1].slice(0, seenInputs[0].length), seenInputs[0]);
+
+    assert.deepEqual(seenInputs[2], [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'user', content: 'u2' },
+        { role: 'assistant', content: 'a2_final' },
+        { role: 'developer', content: 'DYN-2' },
+        { role: 'user', content: 'u3' }
+    ]);
+    provider.owner.close();
+});

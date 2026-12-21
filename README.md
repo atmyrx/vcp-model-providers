@@ -31,8 +31,8 @@
 - **GPT-6.2 / GPT-6.3 Prompt Caching 适配**：
   - 将全部 `system` / `developer` 消息统一投影到 `input[]` 的 `role: "developer"`（避免 GPT-6.2/6.3 将顶层 `instructions` 视为不缓存的本轮附加字段）。
   - 请求同步携带话题级稳定 `session_id` 请求头与 `prompt_cache_key`（若上游以 HTTP 400 拒绝 `prompt_cache_key`，自动安全回退为仅发送 `session_id` 请求头）。
-  - 支持 `<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分，把静态人格/工具规范与动态上下文拆成独立 `developer` 消息。
-  - 内置只记录哈希、不打印正文/凭据的 `[VMPChatGPT][cache]` 诊断日志，透传 `cached_tokens` / `cache_write_tokens` / `reasoning_tokens`。
+  - 支持 `<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分，把静态人格/工具规范与动态上下文拆成独立 `developer` 消息；多轮对话中自动将切分后的动态 `developer` 块沉底至历史对话之后（同轮工具续写内锁定位置），保护 `[静态前缀 + 已提交历史]` 跨消息缓存不被击穿。
+  - 内置只记录哈希/错误码、不打印正文/凭据的 `[VMPChatGPT][cache]` 与 `[VMPChatGPT][err]` 诊断日志，透传 `cached_tokens` / `cache_write_tokens` / `reasoning_tokens`。
 - **推理档位选择（默认档位 + 按模型展开后缀变体）**：
   - 在 VMP 管理页「模型目录」中，每个支持多档位推理的模型可直接下拉选择默认 `reasoning_effort`（如 `默认（不传）` / `low` / `medium` / `high` / `xhigh`），持久化至 `state.json`。
   - 勾选 **「展开后缀」** 后，`/v1/models` 会额外暴露 `vmp/<providerId>/<modelId>-low` / `-medium` / `-high` / `-xhigh` 变体；不同 Agent 可直接在 VCPChat 原生模型下拉列表中各自选档，请求发往上游时自动还原为真实模型名 + `reasoning_effort`。
@@ -114,7 +114,7 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Ag
 <!-- VMP_CACHE_SPLIT -->
 ```
 
-`VMPChatGPT` 会在发送前自动于该标记处切分成两条独立的 `developer` 消息（同时移除标记本身），让前半段静态主体在跨消息追问时也能稳定命中缓存。
+`VMPChatGPT` 会在发送前自动于该标记处切分成独立的 `developer` 消息（同时移除标记本身），并在多轮对话中将后半段动态块自动沉底至历史对话之后（紧贴 `MemoryThinkingTray` 或最后一条 `user` 消息之前；同轮工具续写内锁定位置），让 `[静态前缀 + 已提交历史]` 在跨消息追问时也能稳定命中缓存。
 
 ### 实测参考（`vmp/chatgpt-plan/gpt-6.3-astra`，同 2 条消息 + 1 次工具调用）
 
@@ -145,7 +145,7 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Ag
 npm test
 ```
 
-包含 12 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化）以及安装/幂等重跑/逐字节卸载测试。
+包含 13 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化、动态 `developer` 块沉底与同轮工具续写锚点锁定）以及安装/幂等重跑/逐字节卸载测试。
 
 ---
 
@@ -161,7 +161,7 @@ vcp-model-providers/
 ├── scripts/
 │   └── install.mjs           # 一键安装 / 预检 / 卸载回滚脚本
 ├── tests/
-│   ├── vmp040.test.js        # 12 项核心离线测试
+│   ├── vmp040.test.js        # 13 项核心离线测试
 │   └── installer.test.mjs    # 安装与逐字节回滚测试
 ├── LICENSE
 ├── README.md

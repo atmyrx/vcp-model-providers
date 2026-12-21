@@ -251,12 +251,13 @@ function resolveDefaultStoreDirectory() {
     return path.join(os.homedir(), '.vcptoolbox', 'vmp-chatgpt');
 }
 
-function createWindowsPlanStore({ directory = resolveDefaultStoreDirectory(), codec = null } = {}) {
+function createDefaultPlanStore({ directory = resolveDefaultStoreDirectory(), codec = null } = {}) {
     return createPlanStore({ directory, codec });
 }
 
 module.exports = Object.freeze({
     createPlanStore,
-    createWindowsPlanStore,
+    createDefaultPlanStore,
+    createWindowsPlanStore: createDefaultPlanStore,
     createLocalAesCodec
 });
