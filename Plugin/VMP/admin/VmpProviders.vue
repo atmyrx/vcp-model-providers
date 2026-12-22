@@ -238,7 +238,20 @@ function usageUrl(value?: string | null) {
 
 function schedule(delay: number) {
   clearTimeout(timer)
-  if (!disposed) timer = setTimeout(() => void refresh(), delay)
+  timer = undefined
+  if (disposed) return
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  timer = setTimeout(() => void refresh(), delay)
+}
+
+function handleVisibilityChange() {
+  if (disposed || typeof document === 'undefined') return
+  if (document.visibilityState === 'hidden') {
+    clearTimeout(timer)
+    timer = undefined
+  } else if (!loading.value) {
+    void refresh()
+  }
 }
 
 async function refresh() {
@@ -337,11 +350,20 @@ async function perform(
   }
 }
 
-onMounted(() => void refresh())
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
+  void refresh()
+})
 onBeforeUnmount(() => {
   disposed = true
   revision++
   clearTimeout(timer)
+  timer = undefined
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
   welcomeDialog.value?.close()
   lifetime.abort()
 })

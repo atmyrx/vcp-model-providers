@@ -1354,3 +1354,87 @@ test('14. Turn-1 MemoryThinkingTray stays after deferred dynamic block while sta
         { role: 'user', content: 'u2' }
     ]);
 });
+
+test('15. planStore mtime cache avoids redundant decryption while detecting external corruption, and planProxy resolves asynchronously', async () => {
+    const { resolveProxyUrlAsync, closeCachedAgent } = require('../Plugin/VMPChatGPT/lib/planProxy');
+    const dir = makeTempDir('vmp-store-cache-');
+
+    function makeCountingCodec() {
+        let protectCalls = 0;
+        let unprotectCalls = 0;
+        return {
+            stats: () => ({ protectCalls, unprotectCalls }),
+            protect(plain) {
+                protectCalls++;
+                return Buffer.concat([Buffer.from('XOR1'), plain.map(b => b ^ 0x5A)]);
+            },
+            unprotect(payload) {
+                unprotectCalls++;
+                const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+                if (!buf.subarray(0, 4).equals(Buffer.from('XOR1'))) throw new Error('BAD_MAGIC');
+                return buf.subarray(4).map(b => b ^ 0x5A);
+            }
+        };
+    }
+
+    try {
+        const c1 = makeCountingCodec();
+        const s1 = createPlanStore({ directory: dir, codec: c1 });
+        const profileId = crypto.randomUUID();
+        const now = Date.now();
+        await s1.transaction(state => {
+            state.profiles.push({
+                id: profileId,
+                clientId: 'client_cache_1',
+                subject: 'usr_cache_1',
+                email: 'u@example.com',
+                session: {
+                    clientId: 'client_cache_1',
+                    subject: 'usr_cache_1',
+                    activationId: crypto.randomUUID(),
+                    accessToken: 'at-1',
+                    refreshToken: 'rt-1',
+                    idToken: 'id-1',
+                    scopes: ['openid', 'chatgpt.tokens.use.direct'],
+                    savedAt: now,
+                    expiresAt: now + 3600_000
+                }
+            });
+            state.activeId = profileId;
+        });
+        assert.deepEqual(c1.stats(), { protectCalls: 1, unprotectCalls: 0 });
+
+        for (let i = 0; i < 5; i++) {
+            const id = await s1.transaction(state => state.activeId);
+            assert.equal(id, profileId);
+        }
+        assert.deepEqual(c1.stats(), { protectCalls: 1, unprotectCalls: 0 });
+        await s1.close();
+
+        // Cold instance decrypts once, then hits mtime/size cache on subsequent reads.
+        const c2 = makeCountingCodec();
+        const s2 = createPlanStore({ directory: dir, codec: c2 });
+        assert.equal(await s2.transaction(state => state.activeId), profileId);
+        assert.equal(c2.stats().unprotectCalls, 1);
+        for (let i = 0; i < 4; i++) {
+            assert.equal(await s2.transaction(state => state.activeId), profileId);
+        }
+        assert.equal(c2.stats().unprotectCalls, 1);
+
+        // External corruption must bypass cache and fail closed.
+        const encPath = path.join(dir, 'accounts.vmp.enc');
+        fs.writeFileSync(encPath, Buffer.from('EXTERNAL_CORRUPTION_DIFFERENT_LEN'));
+        await assert.rejects(
+            () => s2.transaction(state => state.activeId),
+            err => err?.code === 'PLAN_STORAGE_UNREADABLE'
+        );
+        await s2.close();
+
+        // Async Windows proxy lookup & safe agent cleanup.
+        const proxy = await resolveProxyUrlAsync();
+        assert.ok(proxy === null || proxy.startsWith('http://') || proxy.startsWith('https://'));
+        closeCachedAgent();
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

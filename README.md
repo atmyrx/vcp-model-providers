@@ -26,7 +26,7 @@
 - **零外部 npm 依赖**：`Plugin/VMPChatGPT/package.json` 的 `dependencies` 为空 `{}`：
   - 凭据本地存储：Node 原生 `crypto` AES-256-GCM 原子加密文件（`accounts.vmp.enc`），损坏时 fail-closed 不覆盖。
   - ID Token 验签：动态 OIDC Discovery + Node 原生 `crypto` RS256/ES256 JWKS 验签。
-  - 系统代理感知：自动读取环境变量代理或 Windows 注册表系统代理（复用宿主已装 `undici` 的 `ProxyAgent`）。
+  - 系统代理感知：自动读取环境变量代理或 Windows 注册表系统代理（异步 `execFile` + 60s 缓存防阻塞，切换代理自动释放旧连接池；复用宿主已装 `undici` 的 `ProxyAgent`）。
   - 浏览器唤起：Windows 使用 `rundll32 url.dll,FileProtocolHandler` 安全传参，避免 `&` 截断 OAuth 查询串。
 - **GPT-6.2 / GPT-6.3 Prompt Caching 适配**：
   - 将全部 `system` / `developer` 消息统一投影到 `input[]` 的 `role: "developer"`（避免 GPT-6.2/6.3 将顶层 `instructions` 视为不缓存的本轮附加字段）。
@@ -147,7 +147,7 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Ag
 npm test
 ```
 
-包含 14 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化、动态 `developer` 块沉底与同轮工具续写锚点锁定、首轮托盘边界与静态 `dailychat` 规则保护）以及安装/幂等重跑/逐字节卸载测试。
+包含 15 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化、动态 `developer` 块沉底与同轮工具续写锚点锁定、首轮托盘边界与静态 `dailychat` 规则保护、`planStore` mtime/size 缓存与异步代理探测）以及安装/幂等重跑/逐字节卸载测试。
 
 ---
 
@@ -163,7 +163,7 @@ vcp-model-providers/
 ├── scripts/
 │   └── install.mjs           # 一键安装 / 预检 / 卸载回滚脚本
 ├── tests/
-│   ├── vmp040.test.js        # 14 项核心离线测试
+│   ├── vmp040.test.js        # 15 项核心离线测试
 │   └── installer.test.mjs    # 安装与逐字节回滚测试
 ├── LICENSE
 ├── README.md

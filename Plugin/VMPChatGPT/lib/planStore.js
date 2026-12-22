@@ -144,13 +144,18 @@ function createPlanStore({ directory, codec } = {}) {
     let closed = false;
     let queue = Promise.resolve();
     let closePromise = null;
+    let dirVerified = false;
+    let cachedSnapshot = null;
 
-    function ensureDirectory() {
+    function ensureDirectory(force = false) {
+        if (!force && dirVerified) return;
         fs.mkdirSync(root, { recursive: true, mode: 0o700 });
         const info = fs.lstatSync(root);
         if (!info.isDirectory() || info.isSymbolicLink()) {
+            dirVerified = false;
             throw failure('PLAN_STORAGE_DIRECTORY');
         }
+        dirVerified = true;
     }
 
     function decode(payload) {
@@ -177,6 +182,7 @@ function createPlanStore({ directory, codec } = {}) {
         let protectedBytes;
         const tmp = filename + '.' + crypto.randomUUID() + '.tmp';
         try {
+            ensureDirectory(true);
             validate(state);
             plain = Buffer.from(JSON.stringify(state), 'utf8');
             if (plain.length > MAX_BYTES) throw failure('PLAN_STORAGE_LIMIT');
@@ -188,7 +194,16 @@ function createPlanStore({ directory, codec } = {}) {
             }
             fs.writeFileSync(tmp, protectedBytes, { mode: 0o600 });
             fs.renameSync(tmp, filename);
+            try {
+                const info = fs.lstatSync(filename);
+                cachedSnapshot = info.isFile() && !info.isSymbolicLink()
+                    ? { mtimeMs: info.mtimeMs, size: info.size, stateJson: plain.toString('utf8') }
+                    : null;
+            } catch {
+                cachedSnapshot = null;
+            }
         } catch {
+            cachedSnapshot = null;
             try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
             throw failure('PLAN_STORAGE_WRITE_FAILED');
         } finally {
@@ -200,11 +215,31 @@ function createPlanStore({ directory, codec } = {}) {
     function readExisting() {
         ensureDirectory();
         const info = fs.lstatSync(filename, { throwIfNoEntry: false });
-        if (!info) return null;
+        if (!info) {
+            cachedSnapshot = null;
+            return null;
+        }
         if (!info.isFile() || info.isSymbolicLink()) {
+            cachedSnapshot = null;
             throw failure('PLAN_STORAGE_FILE');
         }
-        return decode(fs.readFileSync(filename));
+        if (cachedSnapshot &&
+            cachedSnapshot.mtimeMs === info.mtimeMs &&
+            cachedSnapshot.size === info.size) {
+            return JSON.parse(cachedSnapshot.stateJson);
+        }
+        try {
+            const decoded = decode(fs.readFileSync(filename));
+            cachedSnapshot = {
+                mtimeMs: info.mtimeMs,
+                size: info.size,
+                stateJson: JSON.stringify(decoded)
+            };
+            return decoded;
+        } catch (error) {
+            cachedSnapshot = null;
+            throw error;
+        }
     }
 
     function transaction(work, signal) {
@@ -236,7 +271,10 @@ function createPlanStore({ directory, codec } = {}) {
     function close() {
         if (closePromise) return closePromise;
         closed = true;
-        closePromise = queue.then(() => undefined);
+        closePromise = queue.then(() => {
+            cachedSnapshot = null;
+            dirVerified = false;
+        });
         return closePromise;
     }
 
