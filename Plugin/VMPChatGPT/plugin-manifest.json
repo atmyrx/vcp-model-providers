@@ -4,7 +4,7 @@
   "displayName": "VMP ChatGPT 订阅",
   "version": "0.1.0-pre.1",
   "description": "第三方 VMP 供应商插件。通过 Sign in with ChatGPT 使用本人授权的 ChatGPT 套餐。需要 VMP 模型供应商管理。",
-  "author": "瑶序",
+  "author": "瑶序@冬竹子（翔）",
   "pluginType": "service",
   "entryPoint": {
     "type": "nodejs",

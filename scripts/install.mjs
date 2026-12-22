@@ -263,32 +263,56 @@ function patchChatCompletionHandler(text) {
         '      }'
     ].join('\n'), 'chatCompletionHandler.js#nativeTools');
 
-    out = replaceOnce(out,
-        'let firstAiAPIResponse = await fetchUpstreamWithUsage(',
-        [
-            'const sendBoundUpstream = vmpReserved',
-            '                ? (_nativeUrl, options) => {',
-            '                    throwIfRequestAborted();',
-            '                    if (originalBody.model !== vmpRequestedModel ||',
-            '                        typeof options?.body !== "string") {',
-            '                        throw new Error("VMP_REQUEST_CHANGED");',
-            '                    }',
-            '                    return vmpRequestBinding.transport(null, {',
-            '                        body: options.body,',
-            '                        signal: options.signal ?? abortController.signal',
-            '                    });',
-            '                }',
-            '                : fetchUpstreamWithUsage;',
-            '            let firstAiAPIResponse = await sendBoundUpstream('
-        ].join('\n'),
-        'chatCompletionHandler.js#firstFetch'
-    );
+    const pr753Anchor = 'const sendUpstream = projectHome?.wrapFetch(fetchUpstreamWithUsage) || fetchUpstreamWithUsage;';
+    if (out.includes(pr753Anchor)) {
+        out = replaceOnce(out,
+            pr753Anchor,
+            [
+                'const sendBoundUpstream = vmpReserved',
+                '        ? (_nativeUrl, options) => {',
+                '            throwIfRequestAborted();',
+                '            if (originalBody.model !== vmpRequestedModel ||',
+                '                typeof options?.body !== "string") {',
+                '                throw new Error("VMP_REQUEST_CHANGED");',
+                '            }',
+                '            return vmpRequestBinding.transport(null, {',
+                '                body: options.body,',
+                '                signal: options.signal ?? abortController.signal',
+                '            });',
+                '        }',
+                '        : fetchUpstreamWithUsage;',
+                '      const sendUpstream = projectHome?.wrapFetch(sendBoundUpstream) || sendBoundUpstream;'
+            ].join('\n'),
+            'chatCompletionHandler.js#firstFetchPr753'
+        );
+    } else {
+        out = replaceOnce(out,
+            'let firstAiAPIResponse = await fetchUpstreamWithUsage(',
+            [
+                'const sendBoundUpstream = vmpReserved',
+                '                ? (_nativeUrl, options) => {',
+                '                    throwIfRequestAborted();',
+                '                    if (originalBody.model !== vmpRequestedModel ||',
+                '                        typeof options?.body !== "string") {',
+                '                        throw new Error("VMP_REQUEST_CHANGED");',
+                '                    }',
+                '                    return vmpRequestBinding.transport(null, {',
+                '                        body: options.body,',
+                '                        signal: options.signal ?? abortController.signal',
+                '                    });',
+                '                }',
+                '                : fetchUpstreamWithUsage;',
+                '            let firstAiAPIResponse = await sendBoundUpstream('
+            ].join('\n'),
+            'chatCompletionHandler.js#firstFetch'
+        );
 
-    out = replaceOnce(out,
-        'fetchWithRetry: fetchUpstreamWithUsage,',
-        'fetchWithRetry: sendBoundUpstream,',
-        'chatCompletionHandler.js#fetchWithRetry'
-    );
+        out = replaceOnce(out,
+            'fetchWithRetry: fetchUpstreamWithUsage,',
+            'fetchWithRetry: sendBoundUpstream,',
+            'chatCompletionHandler.js#fetchWithRetry'
+        );
+    }
 
     const cleanupAnchor = "      loopCompaction?.atBreakpoint({ kind: 'reply_end', gateBusy: gateBusyAt({ handoffGate }) });";
     out = replaceOnce(out, cleanupAnchor, [
@@ -379,9 +403,7 @@ const customPanel = computed(() => {
 })`,
         'PluginConfig.vue#computed'
     );
-    const saveAnchor = result.includes('\r\n')
-        ? '          v-if="pluginData"\r\n          type="button"\r\n          variant="secondary"\r\n          @click="savePluginConfig"'
-        : '          v-if="pluginData"\n          type="button"\n          variant="secondary"\n          @click="savePluginConfig"';
+    const saveAnchor = '          v-if="pluginData"\n          type="button"\n          variant="secondary"\n          @click="savePluginConfig"';
     result = replaceOnce(result, saveAnchor,
         `          v-if="pluginData && !customPanel"
           type="button"
