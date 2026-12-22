@@ -130,6 +130,13 @@ function textContent(content) {
     return parts.join('\n');
 }
 
+function isDynamicTrayDeveloper(item) {
+    if (item?.role !== 'developer' || typeof item.content !== 'string') return false;
+    return item.content.startsWith('[系统提示:]\n') ||
+        item.content.startsWith('[系统提示:]\r\n') ||
+        item.content.includes('VCP_RAG_BLOCK_START');
+}
+
 // The trusted host owns the final conversation and message roles.
 // This provider performs wire-format adaptation only. It never reads
 // agent files, executes tools or searches memory on its own.
@@ -224,28 +231,44 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
         if (Number.isSafeInteger(deferredInsertIndex) && deferredInsertIndex >= 0) {
             appliedInsertIndex = Math.min(deferredInsertIndex, input.length);
         } else {
-            let leadingDevCount = 0;
-            while (leadingDevCount < input.length && input[leadingDevCount].role === 'developer') {
-                leadingDevCount++;
-            }
-            let firstNonLeadingDevIdx = -1;
-            for (let i = leadingDevCount; i < input.length; i++) {
-                if (input[i].role === 'developer') {
-                    firstNonLeadingDevIdx = i;
+            // Priority 1: first dynamic MemoryThinkingTray / RAG developer block
+            // (matches turn-1 [static, tray, u0] AND skips static dailychat rule
+            // "[系统提示:]请对..." which has no newline right after the prefix).
+            let trayIdx = -1;
+            for (let i = 1; i < input.length; i++) {
+                if (isDynamicTrayDeveloper(input[i])) {
+                    trayIdx = i;
                     break;
                 }
             }
-            if (firstNonLeadingDevIdx !== -1) {
-                appliedInsertIndex = firstNonLeadingDevIdx;
+            if (trayIdx !== -1) {
+                appliedInsertIndex = trayIdx;
             } else {
-                let lastUserIdx = -1;
-                for (let i = input.length - 1; i >= 0; i--) {
-                    if (input[i].role === 'user') {
-                        lastUserIdx = i;
+                // Priority 2: first non-leading developer message.
+                let leadingDevCount = 0;
+                while (leadingDevCount < input.length && input[leadingDevCount].role === 'developer') {
+                    leadingDevCount++;
+                }
+                let firstNonLeadingDevIdx = -1;
+                for (let i = leadingDevCount; i < input.length; i++) {
+                    if (input[i].role === 'developer') {
+                        firstNonLeadingDevIdx = i;
                         break;
                     }
                 }
-                appliedInsertIndex = lastUserIdx !== -1 ? lastUserIdx : input.length;
+                if (firstNonLeadingDevIdx !== -1) {
+                    appliedInsertIndex = firstNonLeadingDevIdx;
+                } else {
+                    // Priority 3: right before the last user message.
+                    let lastUserIdx = -1;
+                    for (let i = input.length - 1; i >= 0; i--) {
+                        if (input[i].role === 'user') {
+                            lastUserIdx = i;
+                            break;
+                        }
+                    }
+                    appliedInsertIndex = lastUserIdx !== -1 ? lastUserIdx : input.length;
+                }
             }
         }
         input.splice(appliedInsertIndex, 0, ...deferredDynamic);

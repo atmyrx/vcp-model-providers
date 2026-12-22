@@ -1293,3 +1293,64 @@ test('13. Deferred dynamic developer block preserves immutable history prefix ac
     ]);
     provider.owner.close();
 });
+
+test('14. Turn-1 MemoryThinkingTray stays after deferred dynamic block while static dailychat system rule stays in prefix', () => {
+    // 1. New topic turn 1 with MemoryThinkingTray inserted right after leading system message.
+    const t1 = projectTextRequest({
+        model: 'gpt-6.3-astra',
+        stream: true,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'system', content: '[系统提示:]\n<!-- VCP_RAG_BLOCK_START {} -->TRAY<!-- VCP_RAG_BLOCK_END -->' },
+            { role: 'user', content: 'u1' }
+        ]
+    });
+    assert.equal(t1.deferredInsertIndex, 1);
+    assert.deepEqual(t1.request.input, [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'developer', content: 'DYN-1' },
+        { role: 'developer', content: '[系统提示:]\n<!-- VCP_RAG_BLOCK_START {} -->TRAY<!-- VCP_RAG_BLOCK_END -->' },
+        { role: 'user', content: 'u1' }
+    ]);
+
+    // Refreshing the tray on a tool continuation must preserve [STATIC, DYN-1] verbatim.
+    const t1Refreshed = projectTextRequest({
+        model: 'gpt-6.3-astra',
+        stream: true,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'system', content: '[系统提示:]\n<!-- VCP_RAG_BLOCK_START {} -->TRAY-REFRESHED<!-- VCP_RAG_BLOCK_END -->' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1_tool' },
+            { role: 'user', content: 'u_tool_res' }
+        ]
+    });
+    assert.deepEqual(t1Refreshed.request.input.slice(0, 2), t1.request.input.slice(0, 2));
+
+    // 2. Multi-turn with static dailychat.json rule ("[系统提示:]请对..." — NO newline after prefix).
+    // Must keep the static dailychat rule and committed history before DYN-1.
+    const multi = projectTextRequest({
+        model: 'gpt-6.3-astra',
+        stream: true,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'system', content: '[系统提示:]请对用户的输入信息做出详尽思考' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'system', content: '[系统提示:]\nTRAY-1' },
+            { role: 'assistant', content: 'a2' },
+            { role: 'user', content: 'u2' }
+        ]
+    });
+    assert.equal(multi.deferredInsertIndex, 4);
+    assert.deepEqual(multi.request.input, [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'developer', content: '[系统提示:]请对用户的输入信息做出详尽思考' },
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'developer', content: 'DYN-1' },
+        { role: 'developer', content: '[系统提示:]\nTRAY-1' },
+        { role: 'assistant', content: 'a2' },
+        { role: 'user', content: 'u2' }
+    ]);
+});

@@ -114,7 +114,9 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Ag
 <!-- VMP_CACHE_SPLIT -->
 ```
 
-`VMPChatGPT` 会在发送前自动于该标记处切分成独立的 `developer` 消息（同时移除标记本身），并在多轮对话中将后半段动态块自动沉底至历史对话之后（紧贴 `MemoryThinkingTray` 或最后一条 `user` 消息之前；同轮工具续写内锁定位置），让 `[静态前缀 + 已提交历史]` 在跨消息追问时也能稳定命中缓存。
+`VMPChatGPT` 会在发送前自动于该标记处切分成独立的 `developer` 消息（同时移除标记本身），并在多轮对话中将后半段动态块自动沉底至历史对话之后（优先紧贴动态 `MemoryThinkingTray` / RAG 托盘之前，即使新话题首轮也不被托盘刷新击穿；同时不会误判无换行的静态 `dailychat` 规则；无托盘时紧贴最后一条 `user` 消息之前；同轮工具续写内锁定位置），让 `[静态前缀 + 已提交历史]` 在跨消息追问时也能稳定命中缓存。
+
+> 提示：若 `Agent/<名称>.txt` 末尾还挂有 `《《MusicDiary日记本:2::Group》》` 等会随工具循环刷新的 RAG 区块，建议一并迁入顶部 `<---VCP记忆思维区Start/End--->` 托盘内，避免工具返回刷新 RAG 时连带击穿动态工具箱缓存。
 
 ### 实测参考（`vmp/chatgpt-plan/gpt-6.3-astra`，同 2 条消息 + 1 次工具调用）
 
@@ -145,7 +147,7 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Ag
 npm test
 ```
 
-包含 13 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化、动态 `developer` 块沉底与同轮工具续写锚点锁定）以及安装/幂等重跑/逐字节卸载测试。
+包含 14 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化、动态 `developer` 块沉底与同轮工具续写锚点锁定、首轮托盘边界与静态 `dailychat` 规则保护）以及安装/幂等重跑/逐字节卸载测试。
 
 ---
 
@@ -161,7 +163,7 @@ vcp-model-providers/
 ├── scripts/
 │   └── install.mjs           # 一键安装 / 预检 / 卸载回滚脚本
 ├── tests/
-│   ├── vmp040.test.js        # 13 项核心离线测试
+│   ├── vmp040.test.js        # 14 项核心离线测试
 │   └── installer.test.mjs    # 安装与逐字节回滚测试
 ├── LICENSE
 ├── README.md
