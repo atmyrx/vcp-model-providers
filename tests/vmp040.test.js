@@ -55,7 +55,7 @@ test('2. AES-256-GCM planStore round-trip and corruption protection', async () =
                 id: profileId,
                 clientId: 'client_test_1',
                 subject: 'user-sub-1',
-                email: 'user@example.com',
+                email: 'xiang@example.com',
                 session: {
                     clientId: 'client_test_1',
                     subject: 'user-sub-1',
@@ -129,7 +129,7 @@ test('3. Zero-dependency OAuth PKCE callback and RS256 JWKS verification', async
                     exp: now + 3600,
                     iat: now - 5,
                     nonce: capturedNonce,
-                    email: 'user@example.com'
+                    email: 'xiang@example.com'
                 },
                 privateKey
             );
@@ -168,7 +168,7 @@ test('3. Zero-dependency OAuth PKCE callback and RS256 JWKS verification', async
 
     assert.equal(grant.clientId, 'client_vmp_99');
     assert.equal(grant.subject, 'usr_12345');
-    assert.equal(grant.email, 'user@example.com');
+    assert.equal(grant.email, 'xiang@example.com');
     assert.equal(grant.accessToken, 'access-tok-ok');
 
     // Tampered token must be rejected.
@@ -187,14 +187,14 @@ test('4. Responses SSE collector ignores unknown events and rejects incomplete s
         'event: response.queued\ndata: {"type":"response.queued","response":{"id":"resp_1"}}\n\n',
         'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"你好，"}\n\n',
         'event: response.output_text.annotation.added\ndata: {"type":"response.output_text.annotation.added","annotation":{"type":"url"}}\n\n',
-        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"测试用户"}\n\n',
-        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"你好，"},{"type":"output_text","text":"测试用户"}]}]}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"翔"}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"你好，"},{"type":"output_text","text":"翔"}]}]}}\n\n',
         'data: [DONE]\n\n'
     ].join('');
     stream.push(Buffer.from(sse, 'utf8'));
     const done = stream.finish();
     assert.equal(done.completed, true);
-    assert.equal(done.text, '你好，测试用户');
+    assert.equal(done.text, '你好，翔');
 
     // Premature termination without response.completed must fail.
     const broken = createPlanEventStream();
@@ -215,15 +215,15 @@ test('5. VCPChat typical request compatibility & listModels caching', async () =
         max_tokens: 4096,
         stream_options: { include_usage: true },
         messages: [
-            { role: 'system', content: '你是示例助手。' },
-            { role: 'user', name: '测试用户', content: [{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] },
+            { role: 'system', content: '你是瑶序。' },
+            { role: 'user', name: '翔', content: [{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] },
             { role: 'assistant', content: '' },
             { role: 'user', content: '继续' }
         ]
     });
     assert.equal(projected.request.instructions, undefined);
     assert.equal(projected.request.input.length, 3);
-    assert.deepEqual(projected.request.input[0], { role: 'developer', content: '你是示例助手。' });
+    assert.deepEqual(projected.request.input[0], { role: 'developer', content: '你是瑶序。' });
     assert.equal(projected.request.input[1].content, '第一段\n第二段');
     assert.ok(projected.omitted.includes('temperature'));
     assert.ok(projected.omitted.includes('max_tokens'));
@@ -519,10 +519,10 @@ test('6. End-to-end VMP local-personal flow: catalog, visibility, stream/non-str
 });
 
 test('7. planProxy normalizes proxy formats and resolves cleanly', () => {
-    assert.equal(normalizeProxyUrl('127.0.0.1:7890'), 'http://127.0.0.1:7890/');
+    assert.equal(normalizeProxyUrl('127.0.0.1:10809'), 'http://127.0.0.1:10809/');
     assert.equal(
-        normalizeProxyUrl('http=127.0.0.1:7890;https=127.0.0.1:7890'),
-        'http://127.0.0.1:7890/'
+        normalizeProxyUrl('http=127.0.0.1:7890;https=127.0.0.1:10809'),
+        'http://127.0.0.1:10809/'
     );
     assert.equal(normalizeProxyUrl('http=127.0.0.1:7890'), 'http://127.0.0.1:7890/');
     assert.equal(normalizeProxyUrl(''), null);
@@ -680,8 +680,8 @@ test('9. cached_tokens and reasoning_tokens pass through stream and non-stream r
 });
 
 test('10. session_id header & prompt_cache_key affinity across turns/topic and isolation across topics', async () => {
-    const topicPathA = 'C:\\Example\\VCPChat\\AppData\\UserData\\_Agent_1\\topics\\topic_1001\\history.json';
-    const topicPathB = 'C:\\Example\\VCPChat\\AppData\\UserData\\_Agent_1\\topics\\topic_1002\\history.json';
+    const topicPathA = 'C:\\Users\\demo\\VCPChat\\AppData\\UserData\\_Agent_1\\topics\\topic_1001\\history.json';
+    const topicPathB = 'C:\\Users\\demo\\VCPChat\\AppData\\UserData\\_Agent_1\\topics\\topic_1002\\history.json';
 
     const sidA1 = deriveSessionId({
         model: 'gpt-6.3-astra',
@@ -1140,8 +1140,9 @@ test('13. Deferred dynamic developer block preserves immutable history prefix ac
     const planStore = require('../Plugin/VMPChatGPT/lib/planStore');
     assert.equal(planStore.createDefaultPlanStore, planStore.createWindowsPlanStore);
 
-    // 1. With MemoryThinkingTray (non-leading developer message): deferred dynamic block
-    // lands right before the tray, keeping [static persona + committed history] untouched.
+    // 1. With MemoryThinkingTray (non-leading dynamic developer message): both deferred
+    // split dynamic block AND dynamic tray sink right before the last user turn, keeping
+    // ALL committed history (including prior tool receipts) in the immutable prefix.
     const withTray1 = projectTextRequest({
         model: 'gpt-6.3-astra',
         stream: true,
@@ -1149,7 +1150,7 @@ test('13. Deferred dynamic developer block preserves immutable history prefix ac
             { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
             { role: 'user', content: 'u1' },
             { role: 'assistant', content: 'a1' },
-            { role: 'system', content: '[系统提示:] TRAY-1' },
+            { role: 'system', content: '[系统提示:]\nTRAY-1' },
             { role: 'assistant', content: 'a2' },
             { role: 'user', content: 'u2' }
         ]
@@ -1158,12 +1159,12 @@ test('13. Deferred dynamic developer block preserves immutable history prefix ac
         { role: 'developer', content: 'STATIC' },
         { role: 'user', content: 'u1' },
         { role: 'assistant', content: 'a1' },
-        { role: 'developer', content: 'DYN-1' },
-        { role: 'developer', content: '[系统提示:] TRAY-1' },
         { role: 'assistant', content: 'a2' },
+        { role: 'developer', content: 'DYN-1' },
+        { role: 'developer', content: '[系统提示:]\nTRAY-1' },
         { role: 'user', content: 'u2' }
     ]);
-    assert.equal(withTray1.deferredInsertIndex, 3);
+    assert.equal(withTray1.deferredInsertIndex, 4);
 
     const withTray2 = projectTextRequest({
         model: 'gpt-6.3-astra',
@@ -1174,7 +1175,7 @@ test('13. Deferred dynamic developer block preserves immutable history prefix ac
             { role: 'assistant', content: 'a1' },
             { role: 'assistant', content: 'a2' },
             { role: 'user', content: 'u2' },
-            { role: 'system', content: '[系统提示:] TRAY-2' },
+            { role: 'system', content: '[系统提示:]\nTRAY-2' },
             { role: 'assistant', content: 'a3' },
             { role: 'user', content: 'u3' }
         ]
@@ -1185,13 +1186,13 @@ test('13. Deferred dynamic developer block preserves immutable history prefix ac
         { role: 'assistant', content: 'a1' },
         { role: 'assistant', content: 'a2' },
         { role: 'user', content: 'u2' },
-        { role: 'developer', content: 'DYN-2' },
-        { role: 'developer', content: '[系统提示:] TRAY-2' },
         { role: 'assistant', content: 'a3' },
+        { role: 'developer', content: 'DYN-2' },
+        { role: 'developer', content: '[系统提示:]\nTRAY-2' },
         { role: 'user', content: 'u3' }
     ]);
-    // Committed prefix [STATIC, u1, a1] is identical across turns even though DYN & TRAY changed.
-    assert.deepEqual(withTray2.request.input.slice(0, 3), withTray1.request.input.slice(0, 3));
+    // Committed prefix [STATIC, u1, a1, a2] is identical across turns even though DYN & TRAY changed.
+    assert.deepEqual(withTray2.request.input.slice(0, 4), withTray1.request.input.slice(0, 4));
 
     // 2. Without tray: lock deferredInsertIndex across tool continuations in the same scope,
     // then slide forward cleanly on the next user turn (new scope).
@@ -1313,7 +1314,7 @@ test('14. Turn-1 MemoryThinkingTray stays after deferred dynamic block while sta
         { role: 'user', content: 'u1' }
     ]);
 
-    // Refreshing the tray on a tool continuation must preserve [STATIC, DYN-1] verbatim.
+    // Refreshing the tray on a tool continuation with locked scope state preserves full Turn-1 prefix.
     const t1Refreshed = projectTextRequest({
         model: 'gpt-6.3-astra',
         stream: true,
@@ -1324,11 +1325,14 @@ test('14. Turn-1 MemoryThinkingTray stays after deferred dynamic block while sta
             { role: 'assistant', content: 'a1_tool' },
             { role: 'user', content: 'u_tool_res' }
         ]
+    }, {
+        deferredInsertIndex: t1.deferredInsertIndex,
+        frozenDeferred: t1.deferredItems
     });
-    assert.deepEqual(t1Refreshed.request.input.slice(0, 2), t1.request.input.slice(0, 2));
+    assert.deepEqual(t1Refreshed.request.input.slice(0, t1.request.input.length), t1.request.input);
 
     // 2. Multi-turn with static dailychat.json rule ("[系统提示:]请对..." — NO newline after prefix).
-    // Must keep the static dailychat rule and committed history before DYN-1.
+    // Static dailychat rule and ALL committed history (including a2) stay before DYN-1 & TRAY-1.
     const multi = projectTextRequest({
         model: 'gpt-6.3-astra',
         stream: true,
@@ -1342,17 +1346,187 @@ test('14. Turn-1 MemoryThinkingTray stays after deferred dynamic block while sta
             { role: 'user', content: 'u2' }
         ]
     });
-    assert.equal(multi.deferredInsertIndex, 4);
+    assert.equal(multi.deferredInsertIndex, 5);
     assert.deepEqual(multi.request.input, [
         { role: 'developer', content: 'STATIC' },
         { role: 'developer', content: '[系统提示:]请对用户的输入信息做出详尽思考' },
         { role: 'user', content: 'u1' },
         { role: 'assistant', content: 'a1' },
+        { role: 'assistant', content: 'a2' },
         { role: 'developer', content: 'DYN-1' },
         { role: 'developer', content: '[系统提示:]\nTRAY-1' },
-        { role: 'assistant', content: 'a2' },
         { role: 'user', content: 'u2' }
     ]);
+});
+
+test('16. Tool-loop dynamic freeze keeps turn-2+ byte-identical, unfreezes on new scope, re-anchors on compaction, and derives session_id from deferred developer', async () => {
+    // 1. deriveSessionId scans deferred developer blocks when topic path is outside firstDev[:1024]
+    const projA = projectTextRequest({
+        model: 'gpt-6.3-astra',
+        stream: true,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\n当前聊天记录文件路径: G:/topics/alpha.jsonl' },
+            { role: 'user', content: 'first message' }
+        ]
+    });
+    const projB = projectTextRequest({
+        model: 'gpt-6.3-astra',
+        stream: true,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\n当前聊天记录文件路径: G:/topics/alpha.jsonl' },
+            { role: 'user', content: 'completely different turn' }
+        ]
+    });
+    assert.equal(deriveSessionId(projA.request), deriveSessionId(projB.request));
+
+    // 2. freezeDynamicInLoop: true freezes DYN & TRAY within same scope, refreshes on new scope, re-anchors if shrunk
+    const makeProvider = (freezeDynamicInLoop) => {
+        const seenInputs = [];
+        const connCtrl = new AbortController();
+        const provider = createPlanProvider({
+            ProviderError,
+            freezeDynamicInLoop,
+            connection: {
+                signal: connCtrl.signal,
+                isReady: () => true,
+                async getCatalog() {
+                    return {
+                        models: [{ slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra', visibility: 'list', context_window: 400000 }]
+                    };
+                },
+                async *openText(req) {
+                    seenInputs.push(req.input);
+                    yield { type: 'delta', text: 'ok' };
+                    yield { type: 'completed', text: 'ok', usage: { input_tokens: 100, output_tokens: 5, total_tokens: 105 } };
+                }
+            }
+        });
+        return { provider, seenInputs };
+    };
+
+    const sig = new AbortController().signal;
+    const { provider: pFreeze, seenInputs: frozen } = makeProvider(true);
+    await pFreeze.adapter.listModels({ signal: sig });
+
+    const scope1 = Object.freeze({});
+    const g1 = await pFreeze.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'system', content: '[系统提示:]\nTRAY-1' },
+            { role: 'user', content: 'u2' }
+        ],
+        signal: sig
+    }, { scope: scope1, signal: sig });
+    await g1.json();
+
+    // Turn 2 in same tool loop: DYN & TRAY refreshed upstream, MUST stay frozen at original content & position
+    const g2 = await pFreeze.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-REFRESHED' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'system', content: '[系统提示:]\nTRAY-REFRESHED' },
+            { role: 'user', content: 'u2' },
+            { role: 'assistant', content: 'a2_tool' },
+            { role: 'user', content: 'u_tool_res' }
+        ],
+        signal: sig
+    }, { scope: scope1, signal: sig });
+    await g2.json();
+
+    assert.deepEqual(frozen[1].slice(0, frozen[0].length), frozen[0]);
+    assert.equal(frozen[1][3].content, 'DYN-1');
+    assert.equal(frozen[1][4].content, '[系统提示:]\nTRAY-1');
+
+    // Compaction shrinks history below locked index inside same scope -> safely re-anchors with fresh dynamic blocks
+    const gCompact = await pFreeze.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-COMPACT' },
+            { role: 'system', content: '[系统提示:]\nTRAY-COMPACT' },
+            { role: 'user', content: 'u_summary' }
+        ],
+        signal: sig
+    }, { scope: scope1, signal: sig });
+    await gCompact.json();
+    assert.deepEqual(frozen[2], [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'developer', content: 'DYN-COMPACT' },
+        { role: 'developer', content: '[系统提示:]\nTRAY-COMPACT' },
+        { role: 'user', content: 'u_summary' }
+    ]);
+
+    // New user scope gets fresh DYN & TRAY sunk before its last user turn
+    const scope2 = Object.freeze({});
+    const g3 = await pFreeze.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-NEW' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'user', content: 'u2' },
+            { role: 'assistant', content: 'a2_final' },
+            { role: 'system', content: '[系统提示:]\nTRAY-NEW' },
+            { role: 'user', content: 'u3' }
+        ],
+        signal: sig
+    }, { scope: scope2, signal: sig });
+    await g3.json();
+    assert.deepEqual(frozen[3], [
+        { role: 'developer', content: 'STATIC' },
+        { role: 'user', content: 'u1' },
+        { role: 'assistant', content: 'a1' },
+        { role: 'user', content: 'u2' },
+        { role: 'assistant', content: 'a2_final' },
+        { role: 'developer', content: 'DYN-NEW' },
+        { role: 'developer', content: '[系统提示:]\nTRAY-NEW' },
+        { role: 'user', content: 'u3' }
+    ]);
+    pFreeze.owner.close();
+
+    // 3. freezeDynamicInLoop: false locks insertIndex but allows refreshed dynamic blocks
+    const { provider: pUnfrozen, seenInputs: unfrozen } = makeProvider(false);
+    await pUnfrozen.adapter.listModels({ signal: sig });
+    const scopeU = Object.freeze({});
+    const u1 = await pUnfrozen.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-1' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'system', content: '[系统提示:]\nTRAY-1' },
+            { role: 'user', content: 'u2' }
+        ],
+        signal: sig
+    }, { scope: scopeU, signal: sig });
+    await u1.json();
+    const u2 = await pUnfrozen.adapter.generate({
+        model: 'gpt-6.3-astra',
+        stream: false,
+        messages: [
+            { role: 'system', content: 'STATIC\n<!-- VMP_CACHE_SPLIT -->\nDYN-2' },
+            { role: 'user', content: 'u1' },
+            { role: 'assistant', content: 'a1' },
+            { role: 'system', content: '[系统提示:]\nTRAY-2' },
+            { role: 'user', content: 'u2' },
+            { role: 'assistant', content: 'a2_tool' },
+            { role: 'user', content: 'u_tool_res' }
+        ],
+        signal: sig
+    }, { scope: scopeU, signal: sig });
+    await u2.json();
+    assert.equal(unfrozen[1][3].content, 'DYN-2');
+    assert.equal(unfrozen[1][4].content, '[系统提示:]\nTRAY-2');
+    pUnfrozen.owner.close();
 });
 
 test('15. planStore mtime cache avoids redundant decryption while detecting external corruption, and planProxy resolves asynchronously', async () => {

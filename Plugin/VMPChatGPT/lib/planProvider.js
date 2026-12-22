@@ -25,7 +25,8 @@ const MAX_CHARS = 8 * 1024 * 1024;
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const CACHE_SPLIT_MARKER = '<!-- VMP_CACHE_SPLIT -->';
 const MAX_FINGERPRINTS = 16;
-const FINGERPRINT_CHUNK_CHARS = 1024;
+const FINGERPRINT_CHUNK_CHARS = 8192;
+const HIGH_CONTEXT_WARN_TOKENS = 180000;
 
 function reject(code) {
     throw new PlanProtocolError(code);
@@ -93,10 +94,18 @@ function deriveSessionId(projectedRequest) {
     const input = Array.isArray(projectedRequest?.input) ? projectedRequest.input : [];
     const firstDev = input.find(item => item?.role === 'developer')?.content ?? '';
     const devHead = typeof firstDev === 'string' ? firstDev.slice(0, 1024) : '';
-    const topicMatch = devHead.match(/当前聊天记录文件路径:\s*([^\r\n]+)/);
+    let topicPath = null;
+    for (const item of input) {
+        if (item?.role !== 'developer' || typeof item.content !== 'string') continue;
+        const m = item.content.match(/当前聊天记录文件路径:\s*([^\r\n]+)/);
+        if (m && m[1].trim()) {
+            topicPath = m[1].trim().toLowerCase();
+            break;
+        }
+    }
     let seedParts;
-    if (topicMatch && topicMatch[1].trim()) {
-        seedParts = [model, 'topic', topicMatch[1].trim().toLowerCase()];
+    if (topicPath) {
+        seedParts = [model, 'topic', topicPath];
     } else {
         const firstUser = input.find(item => item?.role === 'user')?.content ?? '';
         const cleanedUser = typeof firstUser === 'string'
@@ -140,7 +149,9 @@ function isDynamicTrayDeveloper(item) {
 // The trusted host owns the final conversation and message roles.
 // This provider performs wire-format adaptation only. It never reads
 // agent files, executes tools or searches memory on its own.
-function projectTextRequest(request, { omitSampling = true, reasoningLevels = [], deferredInsertIndex = null } = {}) {
+function projectTextRequest(request, {
+    omitSampling = true, reasoningLevels = [], deferredInsertIndex = null, frozenDeferred = null
+} = {}) {
     if (!request || typeof request !== 'object' || Array.isArray(request) ||
         typeof request.model !== 'string' || !SLUG.test(request.model) ||
         typeof request.stream !== 'boolean' ||
@@ -163,7 +174,8 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
     }
 
     const input = [];
-    const deferredDynamic = [];
+    const deferredSplitDynamic = [];
+    const deferredTrayDynamic = [];
     let seenConversation = false;
     let chars = 0;
     let hasUser = false;
@@ -189,9 +201,9 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
             // GPT-6.2/6.3 treat top-level instructions as post-input and uncacheable.
             // Place all system/developer text into input[] as developer items and
             // honor explicit cache split markers as clean message boundaries.
-            // For leading system messages, defer pieces after the split marker until
-            // after committed conversation history so dynamic blocks do not break
-            // the [static persona + history] prompt cache prefix across turns.
+            // Defer both post-split dynamic blocks AND dynamic MemoryThinkingTray / RAG
+            // developer blocks until right before the latest user turn (effective depth=1)
+            // so committed history & large tool receipts remain in the immutable cache prefix.
             if (!seenConversation && text.includes(CACHE_SPLIT_MARKER)) {
                 const pieces = text.split(CACHE_SPLIT_MARKER)
                     .map(piece => piece.trim())
@@ -200,17 +212,29 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
                     input.push(Object.freeze({ role: 'developer', content: pieces[0] }));
                 }
                 for (let i = 1; i < pieces.length; i++) {
-                    deferredDynamic.push(Object.freeze({ role: 'developer', content: pieces[i] }));
+                    deferredSplitDynamic.push(Object.freeze({ role: 'developer', content: pieces[i] }));
                 }
             } else if (text.includes(CACHE_SPLIT_MARKER)) {
                 for (const piece of text.split(CACHE_SPLIT_MARKER)) {
                     const trimmed = piece.trim();
                     if (trimmed.length) {
-                        input.push(Object.freeze({ role: 'developer', content: trimmed }));
+                        const item = Object.freeze({ role: 'developer', content: trimmed });
+                        if (isDynamicTrayDeveloper(item)) {
+                            deferredTrayDynamic.push(item);
+                        } else {
+                            input.push(item);
+                        }
                     }
                 }
             } else {
-                input.push(Object.freeze({ role: 'developer', content: text }));
+                const item = Object.freeze({ role: 'developer', content: text });
+                // Preserve leading static developer rule (e.g. dailychat.json "[系统提示:]请对..."),
+                // sink only dynamic MemoryThinkingTray / RAG blocks (newline or VCP_RAG_BLOCK_START).
+                if (input.length >= 1 && isDynamicTrayDeveloper(item)) {
+                    deferredTrayDynamic.push(item);
+                } else {
+                    input.push(item);
+                }
             }
             break;
         case 'assistant':
@@ -226,52 +250,36 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
 
     if (!hasUser) reject('PLAN_INVALID_REQUEST');
 
+    const freshDeferred = [...deferredSplitDynamic, ...deferredTrayDynamic];
     let appliedInsertIndex = null;
-    if (deferredDynamic.length > 0) {
-        if (Number.isSafeInteger(deferredInsertIndex) && deferredInsertIndex >= 0) {
-            appliedInsertIndex = Math.min(deferredInsertIndex, input.length);
+    let appliedDeferred = freshDeferred;
+
+    const canReuseLock = Number.isSafeInteger(deferredInsertIndex) &&
+        deferredInsertIndex >= 0 &&
+        input.length >= deferredInsertIndex;
+
+    if (canReuseLock && Array.isArray(frozenDeferred)) {
+        appliedInsertIndex = deferredInsertIndex;
+        appliedDeferred = frozenDeferred;
+    } else if (freshDeferred.length > 0) {
+        if (canReuseLock) {
+            appliedInsertIndex = deferredInsertIndex;
         } else {
-            // Priority 1: first dynamic MemoryThinkingTray / RAG developer block
-            // (matches turn-1 [static, tray, u0] AND skips static dailychat rule
-            // "[系统提示:]请对..." which has no newline right after the prefix).
-            let trayIdx = -1;
-            for (let i = 1; i < input.length; i++) {
-                if (isDynamicTrayDeveloper(input[i])) {
-                    trayIdx = i;
+            // Sink right before the last user message so all committed history
+            // (including large prior tool outputs) stays in the immutable prefix.
+            let lastUserIdx = -1;
+            for (let i = input.length - 1; i >= 0; i--) {
+                if (input[i].role === 'user') {
+                    lastUserIdx = i;
                     break;
                 }
             }
-            if (trayIdx !== -1) {
-                appliedInsertIndex = trayIdx;
-            } else {
-                // Priority 2: first non-leading developer message.
-                let leadingDevCount = 0;
-                while (leadingDevCount < input.length && input[leadingDevCount].role === 'developer') {
-                    leadingDevCount++;
-                }
-                let firstNonLeadingDevIdx = -1;
-                for (let i = leadingDevCount; i < input.length; i++) {
-                    if (input[i].role === 'developer') {
-                        firstNonLeadingDevIdx = i;
-                        break;
-                    }
-                }
-                if (firstNonLeadingDevIdx !== -1) {
-                    appliedInsertIndex = firstNonLeadingDevIdx;
-                } else {
-                    // Priority 3: right before the last user message.
-                    let lastUserIdx = -1;
-                    for (let i = input.length - 1; i >= 0; i--) {
-                        if (input[i].role === 'user') {
-                            lastUserIdx = i;
-                            break;
-                        }
-                    }
-                    appliedInsertIndex = lastUserIdx !== -1 ? lastUserIdx : input.length;
-                }
-            }
+            appliedInsertIndex = lastUserIdx !== -1 ? lastUserIdx : input.length;
         }
-        input.splice(appliedInsertIndex, 0, ...deferredDynamic);
+    }
+
+    if (appliedInsertIndex !== null && appliedDeferred.length > 0) {
+        input.splice(appliedInsertIndex, 0, ...appliedDeferred);
     }
 
     const projected = {
@@ -293,7 +301,8 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
     return Object.freeze({
         request: Object.freeze(projected),
         omitted: Object.freeze(omitted),
-        deferredInsertIndex: appliedInsertIndex
+        deferredInsertIndex: appliedInsertIndex,
+        deferredItems: Object.freeze(appliedDeferred)
     });
 }
 
@@ -302,21 +311,22 @@ function projectTextRequest(request, { omitSampling = true, reasoningLevels = []
 // ProviderError is supplied by VMP so the host can safely project failures
 // without this plugin importing implementation files from the host tree.
 function createPlanProvider({
-    connection, ProviderError, omitSampling = true, catalogTtlMs = CATALOG_TTL_MS
+    connection, ProviderError, omitSampling = true, catalogTtlMs = CATALOG_TTL_MS, freezeDynamicInLoop = true
 } = {}) {
     if (!connection || !(connection.signal instanceof AbortSignal) ||
         typeof connection.isReady !== 'function' ||
         typeof connection.getCatalog !== 'function' ||
         typeof connection.openText !== 'function' ||
         typeof ProviderError !== 'function' ||
-        typeof omitSampling !== 'boolean') {
+        typeof omitSampling !== 'boolean' ||
+        typeof freezeDynamicInLoop !== 'boolean') {
         throw new TypeError('Invalid VMPChatGPT provider dependencies.');
     }
 
     const controller = new AbortController();
     const lifetime = AbortSignal.any([controller.signal, connection.signal]);
     const scopeSessions = new WeakMap();
-    const scopeInsertIndices = new WeakMap();
+    const scopeDynamicLocks = new WeakMap();
     const lastFingerprints = new Map();
     let catalog = null;
     let cachedModels = null;
@@ -439,17 +449,23 @@ function createPlanProvider({
 
         try {
             const scope = requestLifetime?.scope;
-            const lockedInsertIndex = (scope && typeof scope === 'object')
-                ? (scopeInsertIndices.get(scope) ?? null)
+            const existingLock = (scope && typeof scope === 'object')
+                ? (scopeDynamicLocks.get(scope) ?? null)
                 : null;
             const projection = projectTextRequest(request, {
                 omitSampling,
                 reasoningLevels: capability.reasoningLevels,
-                deferredInsertIndex: lockedInsertIndex
+                deferredInsertIndex: existingLock?.insertIndex ?? null,
+                frozenDeferred: (freezeDynamicInLoop && existingLock?.items) ? existingLock.items : null
             });
-            if (scope && typeof scope === 'object' && lockedInsertIndex === null &&
-                Number.isSafeInteger(projection.deferredInsertIndex)) {
-                scopeInsertIndices.set(scope, projection.deferredInsertIndex);
+            if (scope && typeof scope === 'object' && Number.isSafeInteger(projection.deferredInsertIndex)) {
+                const reanchored = !existingLock || existingLock.insertIndex !== projection.deferredInsertIndex;
+                if (reanchored) {
+                    scopeDynamicLocks.set(scope, Object.freeze({
+                        insertIndex: projection.deferredInsertIndex,
+                        items: projection.deferredItems
+                    }));
+                }
             }
             lastOmitted = projection.omitted;
             active.throwIfAborted();
@@ -495,9 +511,15 @@ function createPlanProvider({
                         for await (const event of upstream) {
                             if (event?.type === 'completed') {
                                 const u = event.usage;
+                                const inTokens = u?.input_tokens;
                                 console.log(
-                                    `[VMPChatGPT][cache] model=${model} effort=${projection.request.reasoning?.effort ?? 'default'} sid=${sessionId.slice(0, 14)} pck=${isPromptCacheKeySupported() ? 'on' : 'off'} items=${fp.length} roles=${rolesStr} lens=[${lensStr}] match=${cmp.matched}/${cmp.total} diff=${cmp.diff} usage=in:${u?.input_tokens ?? '?'}/cached:${u?.input_tokens_details?.cached_tokens ?? 0}/write:${u?.input_tokens_details?.cache_write_tokens ?? 0}/out:${u?.output_tokens ?? '?'}/reason:${u?.output_tokens_details?.reasoning_tokens ?? 0}`
+                                    `[VMPChatGPT][cache] model=${model} effort=${projection.request.reasoning?.effort ?? 'default'} sid=${sessionId.slice(0, 14)} pck=${isPromptCacheKeySupported() ? 'on' : 'off'} freeze=${freezeDynamicInLoop ? 'on' : 'off'} items=${fp.length} roles=${rolesStr} lens=[${lensStr}] match=${cmp.matched}/${cmp.total} diff=${cmp.diff} usage=in:${inTokens ?? '?'}/cached:${u?.input_tokens_details?.cached_tokens ?? 0}/write:${u?.input_tokens_details?.cache_write_tokens ?? 0}/out:${u?.output_tokens ?? '?'}/reason:${u?.output_tokens_details?.reasoning_tokens ?? 0}`
                                 );
+                                if (typeof inTokens === 'number' && inTokens >= HIGH_CONTEXT_WARN_TOKENS) {
+                                    console.warn(
+                                        `[VMPChatGPT][warn] High context detected: model=${model} sid=${sessionId.slice(0, 14)} input_tokens=${inTokens} (>=${HIGH_CONTEXT_WARN_TOKENS}); consider starting a new topic or enabling LoopCompaction to reduce quota burn.`
+                                    );
+                                }
                             }
                             yield event;
                         }

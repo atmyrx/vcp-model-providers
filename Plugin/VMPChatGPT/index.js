@@ -15,13 +15,28 @@ const descriptor = Object.freeze({
 let initialized = false;
 let attached = null;
 let draining = null;
+let freezeDynamicInLoop = true;
+
+function parseBooleanConfig(value, fallback) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') {
+        const s = value.trim().toLowerCase();
+        if (s === 'true' || s === '1') return true;
+        if (s === 'false' || s === '0') return false;
+    }
+    return fallback;
+}
 
 function failure(code) {
     return Object.assign(new Error(code), { code });
 }
 
-function initialize() {
+function initialize(config = {}) {
     if (draining || attached) throw failure('PROVIDER_LIFECYCLE_BUSY');
+    freezeDynamicInLoop = parseBooleanConfig(
+        config?.VMP_FREEZE_DYNAMIC_IN_LOOP ?? process.env.VMP_FREEZE_DYNAMIC_IN_LOOP,
+        true
+    );
     initialized = true;
 }
 
@@ -50,7 +65,7 @@ async function attachVmp({ version, ProviderError, onChange, omitSampling = true
         if (state.ready && !record.provider && current()) {
             const connection = record.accounts.connection();
             if (connection) {
-                record.provider = createPlanProvider({ connection, ProviderError, omitSampling });
+                record.provider = createPlanProvider({ connection, ProviderError, omitSampling, freezeDynamicInLoop });
             }
         }
         if (!current()) return;

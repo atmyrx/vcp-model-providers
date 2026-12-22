@@ -31,8 +31,9 @@
 - **GPT-6.2 / GPT-6.3 Prompt Caching 适配**：
   - 将全部 `system` / `developer` 消息统一投影到 `input[]` 的 `role: "developer"`（避免 GPT-6.2/6.3 将顶层 `instructions` 视为不缓存的本轮附加字段）。
   - 请求同步携带话题级稳定 `session_id` 请求头与 `prompt_cache_key`（若上游以 HTTP 400 拒绝 `prompt_cache_key`，自动安全回退为仅发送 `session_id` 请求头）。
-  - 支持 `<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分，把静态人格/工具规范与动态上下文拆成独立 `developer` 消息；多轮对话中自动将切分后的动态 `developer` 块沉底至历史对话之后（同轮工具续写内锁定位置），保护 `[静态前缀 + 已提交历史]` 跨消息缓存不被击穿。
-  - 内置只记录哈希/错误码、不打印正文/凭据的 `[VMPChatGPT][cache]` 与 `[VMPChatGPT][err]` 诊断日志，透传 `cached_tokens` / `cache_write_tokens` / `reasoning_tokens`。
+  - 支持 `<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分，把静态人格/工具规范与动态上下文拆成独立 `developer` 消息；多轮对话中自动将切分后的动态 `developer` 块 **与** 动态 `MemoryThinkingTray` / RAG 托盘一并沉底至本轮最后一条 `user` 消息之前（等效 `depth=1`，避免托盘卡在巨型历史工具回执前面击穿缓存）。
+  - **工具循环内冻结动态块**（`VMP_FREEZE_DYNAMIC_IN_LOOP`，默认开启）：在同一次用户回复的多轮工具续写循环内冻结首轮动态块与托盘内容，消除第 2 轮工具返回触发 RAG 刷新导致的缓存塌方；每轮新用户提问仍照常全量刷新，历史被压缩缩短时自动安全重锚定。
+  - 内置只记录哈希/错误码、不打印正文/凭据的 `[VMPChatGPT][cache]`（含 `freeze=on|off`）、`[VMPChatGPT][err]` 与高上下文告警（`input_tokens >= 180000`）诊断日志，透传 `cached_tokens` / `cache_write_tokens` / `reasoning_tokens`；`session_id` 会跨全部 `developer` 块扫描话题路径，且采用轻量分块指纹降低超大上下文哈希开销。
 - **推理档位选择（默认档位 + 按模型展开后缀变体）**：
   - 在 VMP 管理页「模型目录」中，每个支持多档位推理的模型可直接下拉选择默认 `reasoning_effort`（如 `默认（不传）` / `low` / `medium` / `high` / `xhigh`），持久化至 `state.json`。
   - 勾选 **「展开后缀」** 后，`/v1/models` 会额外暴露 `vmp/<providerId>/<modelId>-low` / `-medium` / `-high` / `-xhigh` 变体；不同 Agent 可直接在 VCPChat 原生模型下拉列表中各自选档，请求发往上游时自动还原为真实模型名 + `reasoning_effort`。
@@ -114,7 +115,9 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。如果你的 `Ag
 <!-- VMP_CACHE_SPLIT -->
 ```
 
-`VMPChatGPT` 会在发送前自动于该标记处切分成独立的 `developer` 消息（同时移除标记本身），并在多轮对话中将后半段动态块自动沉底至历史对话之后（优先紧贴动态 `MemoryThinkingTray` / RAG 托盘之前，即使新话题首轮也不被托盘刷新击穿；同时不会误判无换行的静态 `dailychat` 规则；无托盘时紧贴最后一条 `user` 消息之前；同轮工具续写内锁定位置），让 `[静态前缀 + 已提交历史]` 在跨消息追问时也能稳定命中缓存。
+`VMPChatGPT` 会在发送前自动于该标记处切分成独立的 `developer` 消息（同时移除标记本身），并在多轮对话中将后半段动态块与动态 `MemoryThinkingTray` / RAG 托盘一并沉底至**本轮最后一条 `user` 消息之前**（不会误判无换行的静态 `dailychat` 规则），让 `[静态前缀 + 全部已提交历史]` 在跨消息追问时也能稳定命中缓存。
+
+同时，`VMPChatGPT` 在插件配置中提供 `VMP_FREEZE_DYNAMIC_IN_LOOP`（默认 `true`）：在同一次回复的多轮工具续写循环内冻结首轮动态提示与记忆托盘内容，避免第 2 轮工具返回刷新 RAG 托盘击穿缓存；新用户提问时自动解除冻结并全量刷新。若你希望工具循环内每次都重新读取最新托盘内容，可在插件配置中将其设为 `false`（仍保持沉底位置锁定）。
 
 > 提示：若 `Agent/<名称>.txt` 末尾还挂有 `《《MusicDiary日记本:2::Group》》` 等会随工具循环刷新的 RAG 区块，建议一并迁入顶部 `<---VCP记忆思维区Start/End--->` 托盘内，避免工具返回刷新 RAG 时连带击穿动态工具箱缓存。
 
