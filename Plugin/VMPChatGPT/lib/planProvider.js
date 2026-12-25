@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { projectCatalog, PlanProtocolError } = require('./planProtocol');
-const { createVcpPlanResponse, publicFailure } = require('./planResponse');
+const { createVcpPlanResponse, publicFailure, projectUsage } = require('./planResponse');
 const { isPromptCacheKeySupported } = require('./planHttp');
 
 const SAMPLING = new Set([
@@ -13,7 +13,7 @@ const SAMPLING = new Set([
 ]);
 
 const CONTROL = new Set([
-    'model', 'messages', 'stream', 'signal', 'reasoning_effort'
+    'model', 'messages', 'stream', 'signal', 'reasoning_effort', 'reasoning_summary'
 ]);
 
 const NATIVE_TOOL_KEYS = new Set([
@@ -36,9 +36,33 @@ function sha256Hex(value) {
     return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+// 带图片的用户消息 content 是数组，指纹和会话标识也要认得。
+function inputText(content) {
+    if (typeof content === 'string') return content;
+    return Array.isArray(content)
+        ? content.filter(part => part.type === 'input_text').map(part => part.text).join('\n') : '';
+}
+
+function compactPartForFingerprint(part) {
+    if (part?.type === 'input_image' && typeof part.image_url === 'string' && part.image_url.length > 256) {
+        const u = part.image_url;
+        return {
+            type: 'input_image',
+            detail: part.detail ?? 'auto',
+            len: u.length,
+            head: u.slice(0, 96),
+            tail: u.slice(-64)
+        };
+    }
+    return part;
+}
+
 function fingerprintInput(input) {
     return input.map(item => {
-        const content = typeof item?.content === 'string' ? item.content : '';
+        const content = typeof item?.content === 'string' ? item.content
+            : Array.isArray(item?.content)
+                ? JSON.stringify(item.content.map(compactPartForFingerprint))
+                : '';
         const chunks = [];
         for (let offset = 0; offset < content.length; offset += FINGERPRINT_CHUNK_CHARS) {
             chunks.push(sha256Hex(content.slice(offset, offset + FINGERPRINT_CHUNK_CHARS)).slice(0, 12));
@@ -107,10 +131,8 @@ function deriveSessionId(projectedRequest) {
     if (topicPath) {
         seedParts = [model, 'topic', topicPath];
     } else {
-        const firstUser = input.find(item => item?.role === 'user')?.content ?? '';
-        const cleanedUser = typeof firstUser === 'string'
-            ? firstUser.replace(/^\s*\[OneRing通知:[^\]]*\]\s*/, '').slice(0, 512)
-            : '';
+        const firstUser = inputText(input.find(item => item?.role === 'user')?.content);
+        const cleanedUser = firstUser.replace(/^\s*\[OneRing通知:[^\]]*\]\s*/, '').slice(0, 512);
         seedParts = [model, devHead, cleanedUser];
     }
     const hash = sha256Hex(seedParts.join('\0')).slice(0, 32);
@@ -139,6 +161,34 @@ function textContent(content) {
     return parts.join('\n');
 }
 
+// 模型目录写明支持图片时，用户消息里的图片按 input_image 发送。
+// 返回 null 表示这条消息没有媒体，仍按纯文字处理。音频、视频和无法发送的图片各留一句说明，不让整个请求失败。
+const IMAGE_DATA_URL = /^data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/i;
+
+function mediaContent(role, content) {
+    if (!Array.isArray(content) || !content.some(part => part?.type === 'image_url')) return null;
+    const parts = [];
+    for (const part of content) {
+        if (part?.type !== 'image_url') {
+            const text = textContent([part]);
+            if (text.length) parts.push(Object.freeze({ type: 'input_text', text }));
+            continue;
+        }
+        const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
+        const rawDetail = typeof part.image_url === 'object' ? part.image_url?.detail : undefined;
+        const detail = ['low', 'high', 'auto'].includes(rawDetail) ? rawDetail : 'auto';
+        // Responses 接口只有用户消息能带图片。
+        if (role === 'user' && typeof url === 'string' && (IMAGE_DATA_URL.test(url) || /^https:\/\//i.test(url))) {
+            parts.push(Object.freeze({ type: 'input_image', image_url: url, detail }));
+        } else {
+            const kind = /^data:(audio|video)\//i.exec(url || '')?.[1]?.toLowerCase();
+            const name = kind === 'audio' ? '音频' : kind === 'video' ? '视频' : '图片';
+            parts.push(Object.freeze({ type: 'input_text', text: `[这里有一个${name}附件，当前模型通道无法传送，内容未读取]` }));
+        }
+    }
+    return Object.freeze(parts);
+}
+
 function isDynamicTrayDeveloper(item) {
     if (item?.role !== 'developer' || typeof item.content !== 'string') return false;
     return item.content.startsWith('[系统提示:]\n') ||
@@ -150,7 +200,12 @@ function isDynamicTrayDeveloper(item) {
 // This provider performs wire-format adaptation only. It never reads
 // agent files, executes tools or searches memory on its own.
 function projectTextRequest(request, {
-    omitSampling = true, reasoningLevels = [], deferredInsertIndex = null, frozenDeferred = null
+    omitSampling = true,
+    reasoningLevels = [],
+    deferredInsertIndex = null,
+    frozenDeferred = null,
+    imageInput = false,
+    reasoningSummary = false
 } = {}) {
     if (!request || typeof request !== 'object' || Array.isArray(request) ||
         typeof request.model !== 'string' || !SLUG.test(request.model) ||
@@ -189,8 +244,10 @@ function projectTextRequest(request, {
             reject('PLAN_UNSUPPORTED_CAPABILITY');
         }
 
-        const text = textContent(row.content);
-        if (!text.length) continue;
+        const media = imageInput ? mediaContent(row.role, row.content) : null;
+        const hasImage = Boolean(media?.some(part => part.type === 'input_image'));
+        const text = media ? inputText(media) : textContent(row.content);
+        if (!text.length && !hasImage) continue;
         if (!text.isWellFormed()) reject('PLAN_INVALID_REQUEST');
         chars += text.length;
         if (chars > MAX_CHARS) reject('PLAN_REQUEST_TOO_LARGE');
@@ -240,8 +297,8 @@ function projectTextRequest(request, {
         case 'assistant':
         case 'user':
             seenConversation = true;
-            if (row.role === 'user' && text.trim()) hasUser = true;
-            input.push(Object.freeze({ role: row.role, content: text }));
+            if (row.role === 'user' && (text.trim() || hasImage)) hasUser = true;
+            input.push(Object.freeze({ role: row.role, content: hasImage ? media : text }));
             break;
         default:
             reject('PLAN_UNSUPPORTED_CAPABILITY');
@@ -289,13 +346,22 @@ function projectTextRequest(request, {
         stream: true
     };
 
+    if (request.reasoning_summary !== undefined && typeof request.reasoning_summary !== 'boolean') {
+        reject('PLAN_INVALID_REQUEST');
+    }
+    const wantSummary = typeof request.reasoning_summary === 'boolean'
+        ? request.reasoning_summary : Boolean(reasoningSummary);
+    const hasReasoningCapability = Array.isArray(reasoningLevels) && reasoningLevels.length > 0;
+
     if (request.reasoning_effort !== undefined) {
         const effort = request.reasoning_effort;
         if (typeof effort !== 'string' || !Array.isArray(reasoningLevels) ||
             !reasoningLevels.includes(effort)) {
             reject('PLAN_UNSUPPORTED_CAPABILITY');
         }
-        projected.reasoning = Object.freeze({ effort });
+        projected.reasoning = Object.freeze(wantSummary ? { effort, summary: 'auto' } : { effort });
+    } else if (wantSummary && hasReasoningCapability) {
+        projected.reasoning = Object.freeze({ summary: 'auto' });
     }
 
     return Object.freeze({
@@ -311,7 +377,12 @@ function projectTextRequest(request, {
 // ProviderError is supplied by VMP so the host can safely project failures
 // without this plugin importing implementation files from the host tree.
 function createPlanProvider({
-    connection, ProviderError, omitSampling = true, catalogTtlMs = CATALOG_TTL_MS, freezeDynamicInLoop = true
+    connection,
+    ProviderError,
+    omitSampling = true,
+    catalogTtlMs = CATALOG_TTL_MS,
+    freezeDynamicInLoop = true,
+    showReasoningSummary = true
 } = {}) {
     if (!connection || !(connection.signal instanceof AbortSignal) ||
         typeof connection.isReady !== 'function' ||
@@ -319,7 +390,8 @@ function createPlanProvider({
         typeof connection.openText !== 'function' ||
         typeof ProviderError !== 'function' ||
         typeof omitSampling !== 'boolean' ||
-        typeof freezeDynamicInLoop !== 'boolean') {
+        typeof freezeDynamicInLoop !== 'boolean' ||
+        typeof showReasoningSummary !== 'boolean') {
         throw new TypeError('Invalid VMPChatGPT provider dependencies.');
     }
 
@@ -402,7 +474,8 @@ function createPlanProvider({
                     : null;
                 const contextWindow = Number.isSafeInteger(row.context_window) &&
                     row.context_window > 0 ? row.context_window : null;
-                bySlug.set(row.slug, Object.freeze({ reasoningLevels }));
+                const imageInput = Boolean(modalities?.includes('image'));
+                bySlug.set(row.slug, Object.freeze({ reasoningLevels, imageInput }));
                 details.push(Object.freeze({
                     id: row.slug,
                     displayName: labels.get(row.slug) ?? row.slug,
@@ -412,7 +485,7 @@ function createPlanProvider({
                         ? reasoningLevels : null,
                     // The provider's implemented capability is narrower than
                     // the account catalog. Never advertise them as identical.
-                    supportedInput: Object.freeze(['text'])
+                    supportedInput: Object.freeze(imageInput ? ['text', 'image'] : ['text'])
                 }));
             }
             catalog = bySlug;
@@ -452,9 +525,13 @@ function createPlanProvider({
             const existingLock = (scope && typeof scope === 'object')
                 ? (scopeDynamicLocks.get(scope) ?? null)
                 : null;
+            const effectiveSummary = typeof requestLifetime?.reasoningSummary === 'boolean'
+                ? requestLifetime.reasoningSummary : showReasoningSummary;
             const projection = projectTextRequest(request, {
                 omitSampling,
                 reasoningLevels: capability.reasoningLevels,
+                imageInput: capability.imageInput,
+                reasoningSummary: effectiveSummary,
                 deferredInsertIndex: existingLock?.insertIndex ?? null,
                 frozenDeferred: (freezeDynamicInLoop && existingLock?.items) ? existingLock.items : null
             });
@@ -512,6 +589,12 @@ function createPlanProvider({
                             if (event?.type === 'completed') {
                                 const u = event.usage;
                                 const inTokens = u?.input_tokens;
+                                if (typeof requestLifetime?.onUsage === 'function') {
+                                    const projectedUsage = projectUsage(u);
+                                    if (projectedUsage) {
+                                        try { requestLifetime.onUsage(projectedUsage); } catch { /* Best effort only. */ }
+                                    }
+                                }
                                 console.log(
                                     `[VMPChatGPT][cache] model=${model} effort=${projection.request.reasoning?.effort ?? 'default'} sid=${sessionId.slice(0, 14)} pck=${isPromptCacheKeySupported() ? 'on' : 'off'} freeze=${freezeDynamicInLoop ? 'on' : 'off'} items=${fp.length} roles=${rolesStr} lens=[${lensStr}] match=${cmp.matched}/${cmp.total} diff=${cmp.diff} usage=in:${inTokens ?? '?'}/cached:${u?.input_tokens_details?.cached_tokens ?? 0}/write:${u?.input_tokens_details?.cache_write_tokens ?? 0}/out:${u?.output_tokens ?? '?'}/reason:${u?.output_tokens_details?.reasoning_tokens ?? 0}`
                                 );

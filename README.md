@@ -34,6 +34,14 @@
   - 支持 `<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分，把静态人格/工具规范与动态上下文拆成独立 `developer` 消息；多轮对话中自动将切分后的动态 `developer` 块 **与** 动态 `MemoryThinkingTray` / RAG 托盘一并沉底至本轮最后一条 `user` 消息之前（等效 `depth=1`，避免托盘卡在巨型历史工具回执前面击穿缓存）。
   - **工具循环内冻结动态块**（`VMP_FREEZE_DYNAMIC_IN_LOOP`，默认开启）：在同一次用户回复的多轮工具续写循环内冻结首轮动态块与托盘内容，消除第 2 轮工具返回触发 RAG 刷新导致的缓存塌方；每轮新用户提问仍照常全量刷新，历史被压缩缩短时自动安全重锚定。
   - 内置只记录哈希/错误码、不打印正文/凭据的 `[VMPChatGPT][cache]`（含 `freeze=on|off`）、`[VMPChatGPT][err]` 与高上下文告警（`input_tokens >= 180000`）诊断日志，透传 `cached_tokens` / `cache_write_tokens` / `reasoning_tokens`；`session_id` 会跨全部 `developer` 块扫描话题路径，且采用轻量分块指纹降低超大上下文哈希开销。
+- **原生图片输入（含扫描版 PDF 与工具看图）**：
+  - 当账户 `/v1/models` 目录标明模型支持 `image` 时，自动将用户消息中的 PNG、JPEG、WebP、GIF Base64 图片或 `https://` 图片链接以 Responses API `input_image` 原样发送（支持透传 `detail: low | high | auto`，默认 `auto`）。
+  - 同步打通 VCPChat 扫描版 PDF（前端已自动转为 JPEG `image_url`）以及 Agent 工具返回图片（如截图、浏览器视图）。
+  - 音频、视频或不支持的图片格式柔和替换为文字说明占位，防止损坏内容写入历史造成话题永久报错；单次请求上限 `48 MB`。
+  - 缓存诊断指纹对长 Base64 图片采用头尾轻量摘要，纯文本仍保持字符串形态不影响既有缓存前缀。
+- **可开关的「思考过程」摘要展示（默认开启）**：
+  - 管理页提供 **「显示思考过程」** 实时开关（持久化至 `state.json`），也可通过 `VMP_SHOW_REASONING_SUMMARY`（默认 `true`）设置初始默认值；开启时将上游公开思考摘要流转成聊天框可折叠的 `reasoning_content`（不混入正文），若某模型以 HTTP 400 拒绝 `reasoning.summary` 自动按模型回退。
+  - 管理页统计卡片同步修复为实时累计 `Tokens` 与 `缓存命中`（`cachedTokens`）。
 - **推理档位选择（默认档位 + 按模型展开后缀变体）**：
   - 在 VMP 管理页「模型目录」中，每个支持多档位推理的模型可直接下拉选择默认 `reasoning_effort`（如 `默认（不传）` / `low` / `medium` / `high` / `xhigh`），持久化至 `state.json`。
   - 勾选 **「展开后缀」** 后，`/v1/models` 会额外暴露 `vmp/<providerId>/<modelId>-low` / `-medium` / `-high` / `-xhigh` 变体；不同 Agent 可直接在 VCPChat 原生模型下拉列表中各自选档，请求发往上游时自动还原为真实模型名 + `reasoning_effort`。
@@ -107,23 +115,63 @@ node scripts/install.mjs --target /path/to/VCPToolBox --uninstall
 
 ---
 
-## 进阶：优化 Agent Prompt Caching 命中率
+## Prompt Caching 深度优化（插件底层做了哪些改造）
 
-GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。由于每位用户的 `Agent/<名称>.txt` 结构与自定义插件占位符各不相同，**无需套用固定模板**，只需遵循一条通用原则——**静态内容在上、每轮动态内容在下**：
+VCP 的 Agent 提示词、工具指南与日记 RAG 叠加后，单次输入很容易达到 `40k–60k+ tokens`，而一次带工具调用的回复往往要连续发 `3–8` 轮请求。如果静态前缀在任一环节被改写，整段提示词都会退回冷计费，快速耗尽 ChatGPT 的 5 小时订阅额度。
 
-- **静态区（上方）**：固定人设、长期规范、固定工具说明等在多轮对话中逐字不变的内容。
-- **每轮动态区（下方）**：当前时间、会随每轮上下文实时变化的插件变量，以及会按问法动态折叠的工具描述（如 `toolbox_map.json` 中的动态工具组）。
-- **按提问刷新的记忆 / RAG 区块**：建议统一放在 VCP 原生的 `<---VCP记忆思维区Start--->` / `<---VCP记忆思维区End--->` 托盘内，让插件自动对其做沉底与循环冻结，不打断其余静态块。
+为此，`VMPChatGPT` 在底层做了 **5 项专门适配**：
 
-在静动态分界处插入一行标记即可：
+1. **`system` 统一投影为 `input[]` 内的 `role: "developer"`（弃用顶层 `instructions`）**：
+   GPT-6.2 / GPT-6.3 在 `/v1/responses` 中会将顶层 `instructions` 视为本轮附加字段，不参与跨轮前缀缓存；且首轮与追问时记忆托盘搬运会造成 `instructions` 与 `input[0]` 边界漂移。统一投影为 `input[]` 内的 `developer` 消息后，前缀起点彻底锁死。
+2. **话题级稳定 `session_id` 请求头 + `prompt_cache_key` 双重亲和路由**：
+   插件会跨全部 `developer` 块提取当前话题的不可变聊天记录路径（无路径时回退为静态首块哈希），派生确定性 `vmp-s-<hash>` 同时写入 `session_id` 请求头与 `prompt_cache_key`，将同一话题稳定路由至同一缓存节点并隔离不同话题。若上游对某个模型返回 HTTP 400 拒绝 `prompt_cache_key`，自动无感回退为仅发送 `session_id` 请求头。
+3. **`<!-- VMP_CACHE_SPLIT -->` 显式消息边界切分 + 动态尾块自动沉底**：
+   GPT-6.2 / GPT-6.3 严格按**消息边界**匹配前缀缓存。插件在 `<!-- VMP_CACHE_SPLIT -->` 处将系统提示词切分为「静态 `developer` 首块」与「动态 `developer` 尾块」（同时移除标记本身），并在多轮对话中将 **动态 `developer` 尾块 + 动态 `MemoryThinkingTray`（记忆思维托盘）** 一并沉底至本轮最后一条 `user` 消息之前（等效 `depth=1`，精准识别带换行的托盘块，不误伤单行静态 `dailychat` 系统规则）：
+   ```text
+   [静态 developer 前缀]
+     → [第 1..N-1 轮完整历史对话与工具回执（逐字节不变）]
+     → [沉底的动态 developer 尾块 + 记忆思维托盘]
+     → [本轮最新 user 消息]
+   ```
+   跨消息追问时，不仅静态人设命中缓存，**已发生的全部历史对话与大型工具返回结果也能整段命中缓存**。
+4. **同轮多步工具循环动态冻结（`VMP_FREEZE_DYNAMIC_IN_LOOP`，默认 `true`）**：
+   在同一次用户提问触发的多步工具调用循环内，插件会自动锁定首步沉底锚点并冻结动态 `developer` 尾块与记忆托盘文本，消除第 2 步工具返回时因时间戳更新或重跑 RAG 造成的缓存塌方（实测工具续写命中率可达 **99.6%**）。用户发下一条新消息时自动解冻并全量刷新；若中途发生历史压缩（消息数变短），也会自动安全重锚定。
+   （如希望工具循环内每次都重新读取最新托盘内容，可在插件配置中将其设为 `false`，仍保持沉底位置锁定。）
+5. **零隐私泄露的 `[VMPChatGPT][cache]` 分块指纹诊断与管理端缓存看板**：
+   插件按 8KB 分块计算短哈希（**零正文、零凭据**，长 Base64 图片仅取头尾轻量摘要），在日志中打印 `match=X/Y` 与精确失配位置（如 `diff=item[0]~char10240` 或 `diff=append@5`）；同时 `VMP` 管理面板的 **「Token 与缓存」** 卡片会实时汇总 `缓存命中数 (命中率%)`。
+
+---
+
+## `Agent/<名称>.txt` 占位符排布建议（无需固定模板）
+
+每位用户的 `Agent/<名称>.txt` 人设结构与自装插件各不相同，**无需套用固定模板或推倒重写**。只需遵循 **「静态在上、动态在下、RAG 进托盘」** 这条原则，把混在人设前中段的“每轮必变”占位符挪到 `<!-- VMP_CACHE_SPLIT -->` 下方（或原生记忆思维托盘内）即可。
+
+### VCP 官方常见占位符静 / 动态分类速查
+
+| 推荐分区 | 常见官方占位符（参考 `config.env.example` / `toolbox_map.json` / 默认 Agent） | 为什么放这里 |
+| :--- | :--- | :--- |
+| **① 记忆思维托盘区**<br>（顶部 `<---VCP记忆思维区Start--->` … `End`） | `[[...日记本::...]]`、`<<...日记本>>`、`《《...日记本...》》`、`《《...知识库...》》`、`[[VCP元思考...]]` | 随每句提问语义检索变化的 RAG 记忆与元思考块。圈入原生托盘后，`VMPChatGPT` 会在多轮对话中自动将其沉底至末条 `user` 消息前，并在工具循环内冻结。 |
+| **② 静态前缀区**<br>（`<!-- VMP_CACHE_SPLIT -->` 上方） | 角色人设正文、长期准则、手写工具速查、`{{VarUser}}`、`{{VarSystemInfo}}`、`{{VarToolList}}` / `{{VarToolLite}}`、`{{VarDailyNoteGuide}}`、`{{VarJEVTool}}`、`{{VarRendering}}`、`{{TarEmojiPrompt}}`、`{{*表情包}}`（以及指向静态文件的 `{{VarForum}}`、固定文本的 `{{VarHome}}`） | 跨轮次逐字不变的内容。放在上半区作为稳定缓存前缀，静态占比越高，跨消息追问省额度越明显。 |
+| **③ 每轮动态尾区**<br>（`<!-- VMP_CACHE_SPLIT -->` 下方，或一并放入记忆思维托盘） | **实时时间 / 天气 / 日程（最常见的隐蔽缓存杀手）**：`{{TarSysPrompt}}`（官方默认展开含 `{{VarTimeNow}}` 当前时间与 `{{VCPWeatherInfo}}`！不少默认人设将其写在人设中段、`{{VarToolList}}` 之前，每分钟变动都会连累后方数万字工具说明整段失效）、`{{VarTimeNow}}`、`{{Date}}`、`{{Today}}`、`{{VCPWeatherInfo}}` / `{{VCPWeatherInfoNow}}`、`{{VCPNextSchedule}}` | 每分钟或每小时都会变化，必须放到切分标记下方，避免打断上方静态前缀。 |
+| **③ 每轮动态尾区**<br>（同上） | **按问法动态展开/折叠的工具收纳箱（`toolbox_map.json`）**：`{{VCPFileToolBox}}`、`{{VCPMemoToolBox}}`、`{{VCPMediaToolBox}}`、`{{VCPSearchToolBox}}`、`{{VCPContactToolBox}}` 等 | 默认随每句提问语义动态切换展开/折叠状态，放在静态区中段会在追问时击穿前缀；移至 `<!-- VMP_CACHE_SPLIT -->` 下方即可（若希望留在静态区，也可搭配 VCP 原生 `[[VCPStaticFold::Lite]]` / `[[VCPStaticFold::Full]]` 固化折叠态，代价是关闭按问法动态折叠）。 |
+| **③ 每轮动态尾区**<br>（同上） | **定时刷新或实时状态类插件占位符**：如 `{{VCPForumLister}}`（5 分钟刷新帖子列表）、被插件动态改写的首页/状态变量，以及自行安装的各类跨端流水、心境状态、实时看板类占位符 | 只要内容可能跨轮次变动，统一放到切分标记下方就能隔离开对静态前缀的影响。 |
+
+### 三区位置示意骨架
 
 ```markdown
+<---VCP记忆思维区Start--->
+# 随每轮提问变化的 RAG 日记、知识库、元思考
+<---VCP记忆思维区End--->
+
+# 静态前缀区：固定人设、长期准则、{{VarUser}}、{{VarSystemInfo}}、
+# {{VarToolList}}、{{VarDailyNoteGuide}}、{{VarRendering}}、{{TarEmojiPrompt}} 等
+
 <!-- VMP_CACHE_SPLIT -->
+
+# 每轮动态尾区：{{TarSysPrompt}}（含 {{VarTimeNow}} / {{VCPWeatherInfo}}）、
+# {{VCPNextSchedule}}、{{VCPForumLister}}、动态折叠的 {{VCP*ToolBox}}、
+# 以及其他会随轮次或时间变化的自定义插件占位符
 ```
-
-`VMPChatGPT` 会在发送前自动于该标记处切分成独立的 `developer` 消息（同时移除标记本身），并在多轮对话中将后半段动态块与动态 `MemoryThinkingTray` / RAG 托盘一并沉底至**本轮最后一条 `user` 消息之前**（不会误判无换行的静态 `dailychat` 规则），让 `[静态前缀 + 全部已提交历史]` 在跨消息追问时也能稳定命中缓存。
-
-同时，`VMPChatGPT` 在插件配置中提供 `VMP_FREEZE_DYNAMIC_IN_LOOP`（默认 `true`）：在同一次回复的多轮工具续写循环内冻结首轮动态提示与记忆托盘内容，避免第 2 轮工具返回刷新 RAG 托盘击穿缓存；新用户提问时自动解除冻结并全量刷新。若你希望工具循环内每次都重新读取最新托盘内容，可在插件配置中将其设为 `false`（仍保持沉底位置锁定）。
 
 ### 3 步用日志自检你的 `Agent.txt`
 
@@ -162,7 +210,7 @@ GPT-6.2 / GPT-6.3 严格按**消息边界**进行前缀缓存。由于每位用�
 npm test
 ```
 
-包含 16 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化、动态 `developer` 块沉底与同轮工具续写锚点锁定、首轮托盘边界与静态 `dailychat` 规则保护、`VMP_FREEZE_DYNAMIC_IN_LOOP` 工具循环冻结与高上下文告警、`planStore` mtime/size 缓存与异步代理探测）以及安装/幂等重跑/逐字节卸载测试。
+包含 18 项离线单元测试（零依赖加载、AES-256-GCM 加密与损坏保护、OAuth PKCE + RS256 JWKS 验签、SSE 容错、请求兼容与缓存、`session_id` + `prompt_cache_key` 亲和、HTTP 400 回退、默认推理档位与后缀变体展开及隐藏传播/持久化、动态 `developer` 块沉底与同轮工具续写锚点锁定、首轮托盘边界与静态 `dailychat` 规则保护、`VMP_FREEZE_DYNAMIC_IN_LOOP` 工具循环冻结与高上下文告警、`planStore` mtime/size 缓存与异步代理探测、原生图片输入与 `detail` 透传、思考摘要实时开关与 HTTP 400 回退、实时 Token/缓存统计累加）以及安装/幂等重跑/逐字节卸载测试。
 
 ---
 
@@ -178,7 +226,7 @@ vcp-model-providers/
 ├── scripts/
 │   └── install.mjs           # 一键安装 / 预检 / 卸载回滚脚本
 ├── tests/
-│   ├── vmp040.test.js        # 16 项核心离线测试
+│   ├── vmp040.test.js        # 18 项核心离线测试
 │   └── installer.test.mjs    # 安装与逐字节回滚测试
 ├── LICENSE
 ├── README.md
